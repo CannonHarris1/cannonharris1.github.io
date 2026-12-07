@@ -1,4 +1,6 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>html,body{margin:0;background:#0b0d12}[hidden]{display:none!important}img{max-width:100%}</style>
+<script>(function(){var s=document.createElement("script");s.src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";s.async=true;document.head.appendChild(s);})();</script>
 <title>LA Rides</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700;800&display=swap" media="print" onload="this.media='all'">
@@ -263,6 +265,163 @@ body.touching #pop{right:auto;left:calc(16px + env(safe-area-inset-left,0px));bo
 
 <div id="loading"><h1>LA RIDES</h1><p id="loadText">Starting…</p><div id="loadBar"><div id="loadFill"></div></div><div id="loadPct">0%</div></div>
 
+<script>
+/* Account-free online rooms for a normal website (GitHub Pages etc.), built on PeerJS (WebRTC).
+   It offers the same small "room" interface the game already uses inside Claude, so the game code is unchanged.
+   Star layout: the first rider to open room X takes the id "larides-X-host" and relays for everyone else.
+   If the host leaves, the remaining riders race to take over after a short random wait. */
+(function (root) {
+  'use strict';
+  const TOPICS = { chat:1, honk:1, race:1 };
+  const rid = () => Math.random().toString(36).slice(2, 10);
+  const size = o => { try { return JSON.stringify(o).length; } catch (e) { return 1e9; } };
+
+  class PeerRoom {
+    constructor(Peer, code, opts) {
+      this.Peer = Peer; this.code = code; this.opts = opts || {}; this.hostId = 'larides-' + code + '-host';
+      this.me = rid(); this.pres = {}; this.map = new Map();          /* uid -> presence object (everyone, me included) */
+      this.conns = new Map();                                         /* host side: uid -> data connection */
+      this.hostConn = null; this.peer = null; this.isHost = false; this.up = false; this.dead = false; this.timer = 0;
+      this.hp = new Set(); this.hc = new Set(); this.ht = { chat:new Set(), honk:new Set(), race:new Set() };
+    }
+    /* ---- public interface (same shape as the Claude room) ---- */
+    connected() { return this.up; }
+    peers() { const out = []; for (const [id, p] of this.map) out.push({ peer:id, presence:p, isMe:id === this.me, kind:'viewer', guest:false }); return out; }
+    onPeers(fn) { this.hp.add(fn); return () => this.hp.delete(fn); }
+    onConnection(fn) { this.hc.add(fn); return () => this.hc.delete(fn); }
+    on(topic, fn) { const s = this.ht[topic] || (this.ht[topic] = new Set()); s.add(fn); return () => s.delete(fn); }
+    presence(patch) {
+      this.pres = Object.assign({}, this.pres, patch); this.map.set(this.me, this.pres); this.changed();
+      if (this.up) { if (this.isHost) this.bcast({ t:'pres', peer:this.me, d:this.pres }); else this.send(this.hostConn, { t:'pres', d:this.pres }); }
+      return Promise.resolve();
+    }
+    emit(topic, data) {
+      if (!TOPICS[topic]) return Promise.reject({ code:'not_permitted' });
+      if (size(data) > 2000) return Promise.reject({ code:'not_permitted' });
+      this.deliver(topic, this.me, data, true);
+      if (this.up) { if (this.isHost) this.bcast({ t:'emit', topic, peer:this.me, d:data }); else this.send(this.hostConn, { t:'emit', topic, d:data }); }
+      return Promise.resolve();
+    }
+    async leave() {
+      this.dead = true; clearTimeout(this.timer); this.up = false;
+      this.teardown(); this.hp.clear(); this.hc.clear(); for (const k in this.ht) this.ht[k].clear();
+    }
+    /* ---- plumbing ---- */
+    changed() { for (const f of this.hp) { try { f(this.peers()); } catch (e) { /* listener error */ } } }
+    setUp(v) { if (this.up === v) return; this.up = v; for (const f of this.hc) { try { f(v); } catch (e) { /* listener error */ } } }
+    deliver(topic, from, data, isMe) {
+      const s = this.ht[topic]; if (!s) return;
+      for (const f of s) { try { f({ kind:'viewer', isMe, sameTab:isMe, peer:from, data }); } catch (e) { /* listener error */ } }
+    }
+    send(c, m) { try { if (c && c.open) c.send(m); } catch (e) { /* dropped */ } }
+    bcast(m, except) { for (const [id, c] of this.conns) if (id !== except) this.send(c, m); }
+    teardown() {
+      for (const c of this.conns.values()) { try { c.close(); } catch (e) { /* closing */ } } this.conns.clear();
+      if (this.hostConn) { try { this.hostConn.close(); } catch (e) { /* closing */ } } this.hostConn = null;
+      if (this.peer) { try { this.peer.destroy(); } catch (e) { /* closing */ } } this.peer = null;
+    }
+    /* one attempt: become the host, or join the existing host. Resolves once up, rejects on a hard failure */
+    attempt() {
+      return new Promise((resolve, reject) => {
+        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
+        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.attemptMs || 9000);
+        const Peer = this.Peer, p = new Peer(this.hostId, this.opts.peerOpts);
+        this.peer = p;
+        p.on('open', () => {                                         /* we hold the host id */
+          if (this.dead) return; this.isHost = true;
+          this.map.clear(); this.map.set(this.me, this.pres); this.changed();
+          p.on('connection', c => this.hostAccept(c));
+          p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* retry later */ } });
+          p.on('error', () => { /* a bad guest connection must not take the host down */ });
+          this.setUp(true); fin(true);
+        });
+        p.on('error', e => {
+          if (done) return; const type = e && e.type;
+          if (type === 'unavailable-id') { try { p.destroy(); } catch (x) { /* gone */ } this.peer = null; this.joinHost().then(() => fin(true), er => fin(false, er)); }
+          else { this.teardown(); fin(false, { code:'upstream_error', type }); }
+        });
+      });
+    }
+    joinHost() {
+      return new Promise((resolve, reject) => {
+        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
+        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.joinMs || 8000);
+        const p = new this.Peer(undefined, this.opts.peerOpts); this.peer = p; this.isHost = false;
+        p.on('error', e => { if (!done) { this.teardown(); fin(false, { code:'upstream_error', type:e && e.type, retryHost:e && e.type === 'peer-unavailable' }); } });
+        p.on('open', () => {
+          const c = p.connect(this.hostId, { serialization:'json' }); this.hostConn = c;
+          c.on('open', () => this.send(c, { t:'hello', uid:this.me, d:this.pres }));
+          c.on('data', m => { if (m && m.t === 'welcome') { this.guestMsg(m); this.setUp(true); fin(true); } else this.guestMsg(m); });
+          c.on('close', () => this.lost());
+          c.on('error', () => this.lost());
+        });
+      });
+    }
+    guestMsg(m) {
+      if (!m || typeof m !== 'object') return;
+      if (m.t === 'welcome' || m.t === 'snap') {
+        const snap = m.pres && typeof m.pres === 'object' ? m.pres : {}; this.map.clear();
+        for (const id in snap) if (size(snap[id]) < 4000) this.map.set(id, id === this.me ? this.pres : snap[id]);
+        if (!this.map.has(this.me)) this.map.set(this.me, this.pres); this.changed();
+      } else if (m.t === 'pres' && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) < 4000) { this.map.set(m.peer, m.d); this.changed(); }
+      else if (m.t === 'gone' && typeof m.peer === 'string') { this.map.delete(m.peer); this.changed(); }
+      else if (m.t === 'emit' && TOPICS[m.topic] && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) <= 2000) this.deliver(m.topic, m.peer, m.d, false);
+    }
+    hostAccept(c) {
+      let uid = null;
+      c.on('data', m => {
+        if (!m || typeof m !== 'object') return;
+        if (m.t === 'hello') {
+          if (uid || typeof m.uid !== 'string' || !/^[a-z0-9]{4,12}$/.test(m.uid) || this.conns.has(m.uid) || m.uid === this.me || this.conns.size >= 11) { try { c.close(); } catch (e) { /* refuse */ } return; }
+          uid = m.uid; this.conns.set(uid, c);
+          if (m.d && size(m.d) < 4000) this.map.set(uid, m.d);
+          const pres = {}; for (const [id, p] of this.map) pres[id] = p;
+          this.send(c, { t:'welcome', pres }); this.changed();
+          this.bcast({ t:'pres', peer:uid, d:this.map.get(uid) || {} }, uid);
+        } else if (!uid) return;
+        else if (m.t === 'pres' && size(m.d) < 4000) { this.map.set(uid, m.d); this.changed(); this.bcast({ t:'pres', peer:uid, d:m.d }, uid); }
+        else if (m.t === 'emit' && TOPICS[m.topic] && size(m.d) <= 2000) { this.deliver(m.topic, uid, m.d, false); this.bcast({ t:'emit', topic:m.topic, peer:uid, d:m.d }, uid); }
+      });
+      const gone = () => { if (!uid || this.conns.get(uid) !== c) return; this.conns.delete(uid); this.map.delete(uid); this.changed(); this.bcast({ t:'gone', peer:uid }); };
+      c.on('close', gone); c.on('error', gone);
+    }
+    /* guest lost the host: keep the room, try again (one of the guests will become the new host) */
+    lost() {
+      if (this.dead || !this.up) return; this.setUp(false); this.teardown();
+      for (const id of Array.from(this.map.keys())) if (id !== this.me) this.map.delete(id); this.changed();
+      this.retry(0);
+    }
+    retry(n) {
+      if (this.dead) return; const wait = (this.opts.retryMin || 500) + Math.random() * (this.opts.retrySpan || 1500) + n * 500;
+      this.timer = setTimeout(() => {
+        if (this.dead) return;
+        this.attempt().then(() => { if (this.dead) return; if (this.isHost) { this.map.set(this.me, this.pres); this.changed(); } else this.send(this.hostConn, { t:'pres', d:this.pres }); }, () => this.retry(Math.min(n + 1, 6)));
+      }, wait);
+    }
+  }
+
+  /* join(code) -> resolves with a room once connected (host or guest); rejects like the Claude room does */
+  async function join(code, opts) {
+    const Peer = (opts && opts.Peer) || root.Peer;
+    if (!Peer) throw { code:'capability_unavailable' };
+    const r = new PeerRoom(Peer, String(code || 'la-rides'), opts);
+    let last = null;
+    for (let i = 0; i < 3; i++) {
+      try { await r.attempt(); return r; } catch (e) { last = e; r.teardown(); if (i < 2) await new Promise(res => setTimeout(res, (opts && opts.joinGap) != null ? opts.joinGap : 400 + Math.random() * 600)); }
+    }
+    r.dead = true; throw last || { code:'upstream_error' };
+  }
+
+  function install() {
+    if (root.claude && typeof root.claude.use === 'function') return;         /* inside Claude: use the real thing */
+    const saveBlob = (filename, data) => { const u = URL.createObjectURL(data), a = document.createElement('a'); a.href = u; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000); };
+    root.claude = { use: async name => name === 'room' ? { join } : name === 'downloads' ? { save: async ({ filename, data }) => saveBlob(filename, data) } : null };
+  }
+  root.__peerRoom = { join, PeerRoom, install };
+  install();
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
 <script>
 (() => {
 'use strict';
@@ -706,7 +865,7 @@ const BIKES = [
 /* Gold Admin: unlocked only by a code. About 10x the Apex's stock power, pull and battery (top speed 2x, grip and brakes raised, because 10x those would break the physics and the 2 km map). */
 BIKES.push((() => { const a = BIKES.find(b => b.id === 'apex'); return Object.assign({}, a, { id:'admin', name:'Gold Admin', cls:'Admin prototype', hidden:true, gold:true, noCrash:true, punch:6, price:0, mass:a.mass, force:a.force * 10, power:a.power * 10, vmax:a.vmax * 2, brake:a.brake * 3, grip:1.9, batt:a.batt * 10, frame:'#ffc21a', accent:'#fff1a8' }); })());
 
-/* Sky Hover: a flying bike, same code. Space climbs, Down arrow descends. */
+/* Sky Hover: a flying bike, same code. Up arrow climbs, Down arrow descends. */
 BIKES.push((() => { const a = BIKES.find(b => b.id === 'admin'); return Object.assign({}, a, { id:'hover', name:'Sky Hover', cls:'Flying bike (code)', fly:true, gold:false, vmax:95, force:36000, frame:'#0f1d33', accent:'#38e8ff' }); })());
 
 /* The arrows own the front wheel; throttle and brake only change speed.
@@ -1000,7 +1159,7 @@ function stepRider(s, env, dt, ev) {
 }
 
 
-/* Flying bike: no wheels on the ground. W thrust, S brake, A/D turn, Space climb, Down arrow descend. It hovers above whatever is under it. */
+/* Flying bike: no wheels on the ground. W thrust, S brake, A/D turn, Up arrow (or Space) climb, Down arrow descend. It hovers above whatever is under it. */
 function flyStep(s, inp, sp, env, dt, ev) {
   const thrIn = inp.throttle || 0, brkIn = inp.brake || 0;
   s.thr = approach(s.thr, thrIn, 8 * dt);
@@ -1009,8 +1168,8 @@ function flyStep(s, inp, sp, env, dt, ev) {
   s.v = approach(s.v, target, rate * dt);
   const st = clamp(inp.steer || 0, -1, 1);
   s.steer = approach(s.steer, st, 6 * dt);
-  s.psi += s.steer * 1.35 / (1 + Math.abs(s.v) * 0.025) * dt * (Math.abs(s.v) > 0.5 ? 1 : 0.5);
-  const vyT = inp.hop ? 24 : (inp.lean || 0) > 0.3 ? -24 : 0;
+  s.psi += s.steer * 2.3 / (1 + Math.abs(s.v) * 0.012) * dt * (Math.abs(s.v) > 0.5 ? 1 : 0.5);
+  const vyT = (inp.hop || (inp.lean || 0) < -0.3) ? 24 : (inp.lean || 0) > 0.3 ? -24 : 0;   // Up arrow or Space climbs, Down arrow descends
   s.vy = approach(s.vy, vyT, 45 * dt);
   s.y = Math.min(450, s.y + s.vy * dt);
   const nx = s.x + Math.sin(s.psi) * s.v * dt, nz = s.z + Math.cos(s.psi) * s.v * dt;
@@ -1020,7 +1179,7 @@ function flyStep(s, inp, sp, env, dt, ev) {
   const g = env.ground(s.x, s.z).y + 1.0;
   if (s.y < g) { s.y = g; if (s.vy < 0) s.vy = 0; }
   s.air = false; s.th = 0; s.om = 0; s.sway = 0; s.spin = 0; s.stoppie = false;
-  s.lean = approach(s.lean, s.steer * 0.55 * Math.min(1, Math.abs(s.v) / 12), 5 * dt);
+  s.lean = approach(s.lean, -s.steer * 0.55 * Math.min(1, Math.abs(s.v) / 12), 5 * dt);
   s.accel = 0; s.wheel += s.v / sp.R * dt; s.dist += Math.abs(s.v) * dt; s.t += 0;
   return ev;
 }
@@ -1530,23 +1689,10 @@ class World {
     m.style(o.roof || '#77736c', K.STUCCO).flat(x0, z0, x1, z1, y + h);
     m.style(o.trim || color, K.STUCCO);
     if (h < 40) { m.box(cx, y+h+0.3, z0+0.15, sx, 0.6, 0.3); m.box(cx, y+h+0.3, z1-0.15, sx, 0.6, 0.3); m.box(x0+0.15, y+h+0.3, cz, 0.3, 0.6, sz-0.6); m.box(x1-0.15, y+h+0.3, cz, 0.3, 0.6, sz-0.6); }
-    const hv = Math.abs(Math.sin(cx * 12.9898 + cz * 78.233) * 43758.5453) % 1, isPad = !o.noCol && h >= 30 && sx >= 18 && sz >= 18 && hv < 0.22;
-    if (isPad) this.helipad(cx, cz, y + h);
-    else if (!o.noCol && sx > 9 && sz > 9) this.roofProps(cx, cz, sx, sz, y + h, h, hv);
-    if (!isPad && sx > 9 && sz > 9) { m.style('#9aa0a4', 0, { spec:60 }); for (let i = 0; i < 2; i++) m.box(x0 + 3 + r()*(sx-6), y+h+0.55, z0 + 3 + r()*(sz-6), 1.5+r()*2, 1.1, 1.5+r()*1.5); }
-    if (!o.noCol) this.box(x0, z0, x1, z1, y + h + (isPad ? 0.05 : 1), 'a building');
-  }
-  /* a landing pad on a roof: you can ride or fly onto it; the first landing on each pays out */
-  helipad(cx, cz, rt) {
-    const m = this.B(cx, cz), P = 5.5, y = rt + 0.14;
-    m.style('#2d3138', K.CONCRETE).flat(cx - P, cz - P, cx + P, cz + P, y);
-    m.style('#ffcf3a', 0, { glow:170, night:255 }).torus([cx, y + 0.04, cz], 4.6, 0.12, 'y', 36, 5);
-    m.style('#f4f4f0', 0, { glow:40 });
-    m.box(cx - 1.3, y + 0.04, cz, 0.5, 0.06, 3.4, 0, false); m.box(cx + 1.3, y + 0.04, cz, 0.5, 0.06, 3.4, 0, false); m.box(cx, y + 0.04, cz, 2.1, 0.06, 0.5, 0, false);
-    m.style('#35ff9a', 0, { glow:230, night:255 });
-    for (const [a, b] of [[-1,-1],[1,-1],[1,1],[-1,1]]) m.box(cx + a * P, y + 0.14, cz + b * P, 0.32, 0.28, 0.32, 0, false);
-    this.plats.push({ x0:cx - P, z0:cz - P, x1:cx + P, z1:cz + P, y });
-    this.pads.push({ x:cx, z:cz, y, r:P, id:Math.round(cx) + ',' + Math.round(cz) });
+    const hv = Math.abs(Math.sin(cx * 12.9898 + cz * 78.233) * 43758.5453) % 1;
+    if (!o.noCol && sx > 9 && sz > 9) this.roofProps(cx, cz, sx, sz, y + h, h, hv);
+    if (sx > 9 && sz > 9) { m.style('#9aa0a4', 0, { spec:60 }); for (let i = 0; i < 2; i++) m.box(x0 + 3 + r()*(sx-6), y+h+0.55, z0 + 3 + r()*(sz-6), 1.5+r()*2, 1.1, 1.5+r()*1.5); }
+    if (!o.noCol) this.box(x0, z0, x1, z1, y + h + 1, 'a building');
   }
   /* water tanks, antenna masts with beacons and solar panels, picked per building */
   roofProps(cx, cz, sx, sz, rt, h, hv) {
@@ -1562,16 +1708,6 @@ class World {
     } else if (hv >= 0.85) {
       m.style('#1b2a4a', 0, { spec:210 });
       for (let i = -1; i <= 1; i++) { const x = cx + i * 2.6, z = cz + oz * 0.4; m.quad([x - 1.1, rt + 0.2, z - 0.9], [x + 1.1, rt + 0.2, z - 0.9], [x + 1.1, rt + 1.3, z + 0.9], [x - 1.1, rt + 1.3, z + 0.9], V.norm([0, 1.8, -1.1])); }
-    }
-  }
-  /* glowing rings floating over the city: fly or jump through them */
-  skyRings() {
-    const N = 28;
-    for (let k = 0; k < N; k++) {
-      const a = k / N * Math.PI * 2, x = 20 + 760 * Math.cos(a), z = 90 + 640 * Math.sin(a), y = 38 + 55 * (0.5 + 0.5 * Math.sin(a * 2 + 1));
-      const psi = Math.atan2(-760 * Math.sin(a), 640 * Math.cos(a)), m = this.B(x, z);
-      m.style(k % 2 ? '#ff4fd8' : '#38e8ff', 0, { glow:230, night:255 }); m.push(x, y, z, psi); m.torus([0, 0, 0], 6, 0.35, 'z', 28, 6); m.pop();
-      this.rings.push({ x, y, z, R:6.5 });
     }
   }
 
@@ -1846,7 +1982,6 @@ class World {
     yield [0.1, 'Laying roads'];
     this.groundAndRoads();
     yield [0.3, 'Shaping hills, the river and the coast'];
-    this.skyRings();
     this.coast(); this.hills(); this.edges(); this.landmarks(); this.places(); this.mountain(); this.river(); this.plaza(); this.garage();
     yield [0.5, 'Planning blocks and traffic lights'];
     const NZ = ZS.length - 1;
@@ -3441,21 +3576,11 @@ class Game {
     }
     return 'That code is not valid.';
   }
-  /* rooftop landings and sky rings pay out */
-  skyCheck() {
-    const s = this.s, w = this.world; if (s.crashed || this.walking || this.mode === 'menu') return;
-    const P = this.prog.p; P.pads = P.pads || [];
-    for (const q of w.pads) if (Math.abs(s.x - q.x) < q.r && Math.abs(s.z - q.z) < q.r && Math.abs(s.y - q.y) < 1.7 && Math.abs(s.vy) < 3 && Math.abs(s.v) < 9 && !P.pads.includes(q.id)) {
-      P.pads.push(q.id); this.prog.reward(80, 120, 'Rooftop landing'); this.ui.pop('Rooftop landing', `+80 XP · pad ${P.pads.length}`); this.prog.feed('Landed on a rooftop pad'); this.sound.blip(true); this.persist();
-    }
-    this.ringGot = this.ringGot || new Set();
-    for (let i = 0; i < w.rings.length; i++) { if (this.ringGot.has(i)) continue; const q = w.rings[i]; if (Math.hypot(s.x - q.x, s.y - q.y, s.z - q.z) < q.R) { this.ringGot.add(i); this.prog.reward(30, 40, 'Sky ring'); this.ui.pop('Sky ring', `${this.ringGot.size} / ${w.rings.length}`); this.sound.blip(true); } }
-  }
   persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(this.save)); } catch (e) { /* private window: settings last for this visit */ } }
   bikeBase() { return BIKES.find(b => b.id === this.save.bike) || BIKES[0]; }
   bikeConfig(id = this.save.bike) { return makeBikeConfig(id, this.save.garage[id]); }
   setBikeOption(key, val) { const id = this.save.bike; this.save.garage[id] = Object.assign({}, this.save.garage[id], { [key]:val }); this.persist(); this.buildPlayerBike(); }
-  selectBike(id) { this.save.bike = id; this.persist(); this.buildPlayerBike(); this.s.batt = 1; const b = BIKES.find(x => x.id === id); if (b && b.fly && this.ui && this.ui.toast) this.ui.toast('Sky Hover: Space climbs, Down arrow descends'); }
+  selectBike(id) { this.save.bike = id; this.persist(); this.buildPlayerBike(); this.s.batt = 1; const b = BIKES.find(x => x.id === id); if (b && b.fly && this.ui && this.ui.toast) this.ui.toast('Sky Hover: Up arrow climbs, Down arrow descends'); }
   buildPlayerBike() {
     const cfg = this.bikeConfig(); this.cfg = cfg; this.spec = effectiveSpec(this.bikeBase(), cfg);
     if (this.bike) this.scene.freeBike(this.bike);
@@ -3832,7 +3957,6 @@ class Game {
     if (this.walking) { inp.lean = 0; inp.hop = false; inp.stand = false; inp.front = 0; inp.onehand = false; inp.leg = false; inp.throttle = (inp.throttle || 0) * 0.5; if (this.s.crashed || this.mode !== 'ride') this.walking = false; }
     this.s.invuln = !!this.spec.noCrash;
     const ev = this.mode === 'menu' ? [] : stepBike(this.s, inp, this.spec, this.save.settings.assist, this.env2, dt);
-    this.skyCheck();
     const s = this.s;
     if (this.pendingKnock) { ev.push({ type:'bump', hit:Math.min(8, this.pendingKnock), what:'another rider' }); this.ui.pop('Biker down', 'You knocked a rider off'); this.pendingKnock = 0; }
     if (this.walking && !s.crashed) { s.v = clamp(s.v, -1.3, 1.8); s.th = 0; s.om = 0; s.air = false; }
@@ -4466,4 +4590,4 @@ boot().catch(e => { const l = document.getElementById('loading'); if (l) { l.cla
 })();
 </script>
 
-</body></html>
+</html>
