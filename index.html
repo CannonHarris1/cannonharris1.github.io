@@ -1,4 +1,6 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>html,body{margin:0;background:#0b0d12}[hidden]{display:none!important}img{max-width:100%}</style>
+<script>(function(){var s=document.createElement("script");s.src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";s.async=true;document.head.appendChild(s);})();</script>
 <title>LA Rides</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700;800&display=swap" media="print" onload="this.media='all'">
@@ -265,6 +267,163 @@ body.touching #pop{right:auto;left:calc(16px + env(safe-area-inset-left,0px));bo
 
 <div id="loading"><h1>LA RIDES</h1><p id="loadText">Starting…</p><div id="loadBar"><div id="loadFill"></div></div><div id="loadPct">0%</div></div>
 
+<script>
+/* Account-free online rooms for a normal website (GitHub Pages etc.), built on PeerJS (WebRTC).
+   It offers the same small "room" interface the game already uses inside Claude, so the game code is unchanged.
+   Star layout: the first rider to open room X takes the id "larides-X-host" and relays for everyone else.
+   If the host leaves, the remaining riders race to take over after a short random wait. */
+(function (root) {
+  'use strict';
+  const TOPICS = { chat:1, honk:1, race:1 };
+  const rid = () => Math.random().toString(36).slice(2, 10);
+  const size = o => { try { return JSON.stringify(o).length; } catch (e) { return 1e9; } };
+
+  class PeerRoom {
+    constructor(Peer, code, opts) {
+      this.Peer = Peer; this.code = code; this.opts = opts || {}; this.hostId = 'larides-' + code + '-host';
+      this.me = rid(); this.pres = {}; this.map = new Map();          /* uid -> presence object (everyone, me included) */
+      this.conns = new Map();                                         /* host side: uid -> data connection */
+      this.hostConn = null; this.peer = null; this.isHost = false; this.up = false; this.dead = false; this.timer = 0;
+      this.hp = new Set(); this.hc = new Set(); this.ht = { chat:new Set(), honk:new Set(), race:new Set() };
+    }
+    /* ---- public interface (same shape as the Claude room) ---- */
+    connected() { return this.up; }
+    peers() { const out = []; for (const [id, p] of this.map) out.push({ peer:id, presence:p, isMe:id === this.me, kind:'viewer', guest:false }); return out; }
+    onPeers(fn) { this.hp.add(fn); return () => this.hp.delete(fn); }
+    onConnection(fn) { this.hc.add(fn); return () => this.hc.delete(fn); }
+    on(topic, fn) { const s = this.ht[topic] || (this.ht[topic] = new Set()); s.add(fn); return () => s.delete(fn); }
+    presence(patch) {
+      this.pres = Object.assign({}, this.pres, patch); this.map.set(this.me, this.pres); this.changed();
+      if (this.up) { if (this.isHost) this.bcast({ t:'pres', peer:this.me, d:this.pres }); else this.send(this.hostConn, { t:'pres', d:this.pres }); }
+      return Promise.resolve();
+    }
+    emit(topic, data) {
+      if (!TOPICS[topic]) return Promise.reject({ code:'not_permitted' });
+      if (size(data) > 2000) return Promise.reject({ code:'not_permitted' });
+      this.deliver(topic, this.me, data, true);
+      if (this.up) { if (this.isHost) this.bcast({ t:'emit', topic, peer:this.me, d:data }); else this.send(this.hostConn, { t:'emit', topic, d:data }); }
+      return Promise.resolve();
+    }
+    async leave() {
+      this.dead = true; clearTimeout(this.timer); this.up = false;
+      this.teardown(); this.hp.clear(); this.hc.clear(); for (const k in this.ht) this.ht[k].clear();
+    }
+    /* ---- plumbing ---- */
+    changed() { for (const f of this.hp) { try { f(this.peers()); } catch (e) { /* listener error */ } } }
+    setUp(v) { if (this.up === v) return; this.up = v; for (const f of this.hc) { try { f(v); } catch (e) { /* listener error */ } } }
+    deliver(topic, from, data, isMe) {
+      const s = this.ht[topic]; if (!s) return;
+      for (const f of s) { try { f({ kind:'viewer', isMe, sameTab:isMe, peer:from, data }); } catch (e) { /* listener error */ } }
+    }
+    send(c, m) { try { if (c && c.open) c.send(m); } catch (e) { /* dropped */ } }
+    bcast(m, except) { for (const [id, c] of this.conns) if (id !== except) this.send(c, m); }
+    teardown() {
+      for (const c of this.conns.values()) { try { c.close(); } catch (e) { /* closing */ } } this.conns.clear();
+      if (this.hostConn) { try { this.hostConn.close(); } catch (e) { /* closing */ } } this.hostConn = null;
+      if (this.peer) { try { this.peer.destroy(); } catch (e) { /* closing */ } } this.peer = null;
+    }
+    /* one attempt: become the host, or join the existing host. Resolves once up, rejects on a hard failure */
+    attempt() {
+      return new Promise((resolve, reject) => {
+        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
+        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.attemptMs || 9000);
+        const Peer = this.Peer, p = new Peer(this.hostId, this.opts.peerOpts);
+        this.peer = p;
+        p.on('open', () => {                                         /* we hold the host id */
+          if (this.dead) return; this.isHost = true;
+          this.map.clear(); this.map.set(this.me, this.pres); this.changed();
+          p.on('connection', c => this.hostAccept(c));
+          p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* retry later */ } });
+          p.on('error', () => { /* a bad guest connection must not take the host down */ });
+          this.setUp(true); fin(true);
+        });
+        p.on('error', e => {
+          if (done) return; const type = e && e.type;
+          if (type === 'unavailable-id') { try { p.destroy(); } catch (x) { /* gone */ } this.peer = null; this.joinHost().then(() => fin(true), er => fin(false, er)); }
+          else { this.teardown(); fin(false, { code:'upstream_error', type }); }
+        });
+      });
+    }
+    joinHost() {
+      return new Promise((resolve, reject) => {
+        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
+        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.joinMs || 8000);
+        const p = new this.Peer(undefined, this.opts.peerOpts); this.peer = p; this.isHost = false;
+        p.on('error', e => { if (!done) { this.teardown(); fin(false, { code:'upstream_error', type:e && e.type, retryHost:e && e.type === 'peer-unavailable' }); } });
+        p.on('open', () => {
+          const c = p.connect(this.hostId, { serialization:'json' }); this.hostConn = c;
+          c.on('open', () => this.send(c, { t:'hello', uid:this.me, d:this.pres }));
+          c.on('data', m => { if (m && m.t === 'welcome') { this.guestMsg(m); this.setUp(true); fin(true); } else this.guestMsg(m); });
+          c.on('close', () => this.lost());
+          c.on('error', () => this.lost());
+        });
+      });
+    }
+    guestMsg(m) {
+      if (!m || typeof m !== 'object') return;
+      if (m.t === 'welcome' || m.t === 'snap') {
+        const snap = m.pres && typeof m.pres === 'object' ? m.pres : {}; this.map.clear();
+        for (const id in snap) if (size(snap[id]) < 4000) this.map.set(id, id === this.me ? this.pres : snap[id]);
+        if (!this.map.has(this.me)) this.map.set(this.me, this.pres); this.changed();
+      } else if (m.t === 'pres' && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) < 4000) { this.map.set(m.peer, m.d); this.changed(); }
+      else if (m.t === 'gone' && typeof m.peer === 'string') { this.map.delete(m.peer); this.changed(); }
+      else if (m.t === 'emit' && TOPICS[m.topic] && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) <= 2000) this.deliver(m.topic, m.peer, m.d, false);
+    }
+    hostAccept(c) {
+      let uid = null;
+      c.on('data', m => {
+        if (!m || typeof m !== 'object') return;
+        if (m.t === 'hello') {
+          if (uid || typeof m.uid !== 'string' || !/^[a-z0-9]{4,12}$/.test(m.uid) || this.conns.has(m.uid) || m.uid === this.me || this.conns.size >= 9) { try { c.close(); } catch (e) { /* refuse */ } return; }
+          uid = m.uid; this.conns.set(uid, c);
+          if (m.d && size(m.d) < 4000) this.map.set(uid, m.d);
+          const pres = {}; for (const [id, p] of this.map) pres[id] = p;
+          this.send(c, { t:'welcome', pres }); this.changed();
+          this.bcast({ t:'pres', peer:uid, d:this.map.get(uid) || {} }, uid);
+        } else if (!uid) return;
+        else if (m.t === 'pres' && size(m.d) < 4000) { this.map.set(uid, m.d); this.changed(); this.bcast({ t:'pres', peer:uid, d:m.d }, uid); }
+        else if (m.t === 'emit' && TOPICS[m.topic] && size(m.d) <= 2000) { this.deliver(m.topic, uid, m.d, false); this.bcast({ t:'emit', topic:m.topic, peer:uid, d:m.d }, uid); }
+      });
+      const gone = () => { if (!uid || this.conns.get(uid) !== c) return; this.conns.delete(uid); this.map.delete(uid); this.changed(); this.bcast({ t:'gone', peer:uid }); };
+      c.on('close', gone); c.on('error', gone);
+    }
+    /* guest lost the host: keep the room, try again (one of the guests will become the new host) */
+    lost() {
+      if (this.dead || !this.up) return; this.setUp(false); this.teardown();
+      for (const id of Array.from(this.map.keys())) if (id !== this.me) this.map.delete(id); this.changed();
+      this.retry(0);
+    }
+    retry(n) {
+      if (this.dead) return; const wait = (this.opts.retryMin || 500) + Math.random() * (this.opts.retrySpan || 1500) + n * 500;
+      this.timer = setTimeout(() => {
+        if (this.dead) return;
+        this.attempt().then(() => { if (this.dead) return; if (this.isHost) { this.map.set(this.me, this.pres); this.changed(); } else this.send(this.hostConn, { t:'pres', d:this.pres }); }, () => this.retry(Math.min(n + 1, 6)));
+      }, wait);
+    }
+  }
+
+  /* join(code) -> resolves with a room once connected (host or guest); rejects like the Claude room does */
+  async function join(code, opts) {
+    const Peer = (opts && opts.Peer) || root.Peer;
+    if (!Peer) throw { code:'capability_unavailable' };
+    const r = new PeerRoom(Peer, String(code || 'la-rides'), opts);
+    let last = null;
+    for (let i = 0; i < 3; i++) {
+      try { await r.attempt(); return r; } catch (e) { last = e; r.teardown(); if (i < 2) await new Promise(res => setTimeout(res, (opts && opts.joinGap) != null ? opts.joinGap : 400 + Math.random() * 600)); }
+    }
+    r.dead = true; throw last || { code:'upstream_error' };
+  }
+
+  function install() {
+    if (root.claude && typeof root.claude.use === 'function') return;         /* inside Claude: use the real thing */
+    const saveBlob = (filename, data) => { const u = URL.createObjectURL(data), a = document.createElement('a'); a.href = u; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000); };
+    root.claude = { use: async name => name === 'room' ? { join } : name === 'downloads' ? { save: async ({ filename, data }) => saveBlob(filename, data) } : null };
+  }
+  root.__peerRoom = { join, PeerRoom, install };
+  install();
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
 <script>
 (() => {
 'use strict';
@@ -4775,4 +4934,4 @@ boot().catch(e => { const l = document.getElementById('loading'); if (l) { l.cla
 })();
 </script>
 
-</body></html>
+</html>
