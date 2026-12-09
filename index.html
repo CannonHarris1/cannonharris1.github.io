@@ -1,6 +1,4 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>html,body{margin:0;background:#0b0d12}[hidden]{display:none!important}img{max-width:100%}</style>
-<script>(function(){var s=document.createElement("script");s.src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";s.async=true;document.head.appendChild(s);})();</script>
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
 <title>LA Rides</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700;800&display=swap" media="print" onload="this.media='all'">
@@ -210,6 +208,7 @@ body.touching #pop{right:auto;left:calc(16px + env(safe-area-inset-left,0px));bo
 .onl .acts{display:flex;gap:8px;flex-wrap:wrap}
 @media (max-height:480px){ #chatlog{top:70px} .onl .chatlog{height:90px} }
 @media (prefers-reduced-motion:reduce){ #pop,#toast{transition:none} }
+#spotHint{position:fixed;left:50%;bottom:132px;transform:translateX(-50%);z-index:12;background:rgba(14,16,21,.88);color:#ffd27a;border:1px solid rgba(255,177,43,.55);border-radius:10px;padding:8px 14px;font:600 15px 'Barlow',system-ui,sans-serif;letter-spacing:.02em;cursor:pointer;max-width:86vw;text-align:center}
 </style>
 
 <canvas id="view" tabindex="0" aria-label="LA Rides 3D game view"></canvas>
@@ -225,6 +224,7 @@ body.touching #pop{right:auto;left:calc(16px + env(safe-area-inset-left,0px));bo
   <div id="tags" hidden></div>
   <div id="chatlog" aria-live="polite"></div>
   <div id="modebox" hidden><span id="mbA"></span><span id="mbB"></span><span id="mbC"></span></div>
+  <div id="spotHint" hidden></div>
   <div id="toast" role="status"></div>
   <div id="pop" aria-live="polite"><span id="popLabel"></span><span id="popValue"></span></div>
   <div id="trick" hidden><span id="tTime"></span><span id="tDist"></span><span id="tScore"></span><span id="tMult"></span></div>
@@ -265,163 +265,6 @@ body.touching #pop{right:auto;left:calc(16px + env(safe-area-inset-left,0px));bo
 
 <div id="loading"><h1>LA RIDES</h1><p id="loadText">Starting…</p><div id="loadBar"><div id="loadFill"></div></div><div id="loadPct">0%</div></div>
 
-<script>
-/* Account-free online rooms for a normal website (GitHub Pages etc.), built on PeerJS (WebRTC).
-   It offers the same small "room" interface the game already uses inside Claude, so the game code is unchanged.
-   Star layout: the first rider to open room X takes the id "larides-X-host" and relays for everyone else.
-   If the host leaves, the remaining riders race to take over after a short random wait. */
-(function (root) {
-  'use strict';
-  const TOPICS = { chat:1, honk:1, race:1 };
-  const rid = () => Math.random().toString(36).slice(2, 10);
-  const size = o => { try { return JSON.stringify(o).length; } catch (e) { return 1e9; } };
-
-  class PeerRoom {
-    constructor(Peer, code, opts) {
-      this.Peer = Peer; this.code = code; this.opts = opts || {}; this.hostId = 'larides-' + code + '-host';
-      this.me = rid(); this.pres = {}; this.map = new Map();          /* uid -> presence object (everyone, me included) */
-      this.conns = new Map();                                         /* host side: uid -> data connection */
-      this.hostConn = null; this.peer = null; this.isHost = false; this.up = false; this.dead = false; this.timer = 0;
-      this.hp = new Set(); this.hc = new Set(); this.ht = { chat:new Set(), honk:new Set(), race:new Set() };
-    }
-    /* ---- public interface (same shape as the Claude room) ---- */
-    connected() { return this.up; }
-    peers() { const out = []; for (const [id, p] of this.map) out.push({ peer:id, presence:p, isMe:id === this.me, kind:'viewer', guest:false }); return out; }
-    onPeers(fn) { this.hp.add(fn); return () => this.hp.delete(fn); }
-    onConnection(fn) { this.hc.add(fn); return () => this.hc.delete(fn); }
-    on(topic, fn) { const s = this.ht[topic] || (this.ht[topic] = new Set()); s.add(fn); return () => s.delete(fn); }
-    presence(patch) {
-      this.pres = Object.assign({}, this.pres, patch); this.map.set(this.me, this.pres); this.changed();
-      if (this.up) { if (this.isHost) this.bcast({ t:'pres', peer:this.me, d:this.pres }); else this.send(this.hostConn, { t:'pres', d:this.pres }); }
-      return Promise.resolve();
-    }
-    emit(topic, data) {
-      if (!TOPICS[topic]) return Promise.reject({ code:'not_permitted' });
-      if (size(data) > 2000) return Promise.reject({ code:'not_permitted' });
-      this.deliver(topic, this.me, data, true);
-      if (this.up) { if (this.isHost) this.bcast({ t:'emit', topic, peer:this.me, d:data }); else this.send(this.hostConn, { t:'emit', topic, d:data }); }
-      return Promise.resolve();
-    }
-    async leave() {
-      this.dead = true; clearTimeout(this.timer); this.up = false;
-      this.teardown(); this.hp.clear(); this.hc.clear(); for (const k in this.ht) this.ht[k].clear();
-    }
-    /* ---- plumbing ---- */
-    changed() { for (const f of this.hp) { try { f(this.peers()); } catch (e) { /* listener error */ } } }
-    setUp(v) { if (this.up === v) return; this.up = v; for (const f of this.hc) { try { f(v); } catch (e) { /* listener error */ } } }
-    deliver(topic, from, data, isMe) {
-      const s = this.ht[topic]; if (!s) return;
-      for (const f of s) { try { f({ kind:'viewer', isMe, sameTab:isMe, peer:from, data }); } catch (e) { /* listener error */ } }
-    }
-    send(c, m) { try { if (c && c.open) c.send(m); } catch (e) { /* dropped */ } }
-    bcast(m, except) { for (const [id, c] of this.conns) if (id !== except) this.send(c, m); }
-    teardown() {
-      for (const c of this.conns.values()) { try { c.close(); } catch (e) { /* closing */ } } this.conns.clear();
-      if (this.hostConn) { try { this.hostConn.close(); } catch (e) { /* closing */ } } this.hostConn = null;
-      if (this.peer) { try { this.peer.destroy(); } catch (e) { /* closing */ } } this.peer = null;
-    }
-    /* one attempt: become the host, or join the existing host. Resolves once up, rejects on a hard failure */
-    attempt() {
-      return new Promise((resolve, reject) => {
-        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
-        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.attemptMs || 9000);
-        const Peer = this.Peer, p = new Peer(this.hostId, this.opts.peerOpts);
-        this.peer = p;
-        p.on('open', () => {                                         /* we hold the host id */
-          if (this.dead) return; this.isHost = true;
-          this.map.clear(); this.map.set(this.me, this.pres); this.changed();
-          p.on('connection', c => this.hostAccept(c));
-          p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* retry later */ } });
-          p.on('error', () => { /* a bad guest connection must not take the host down */ });
-          this.setUp(true); fin(true);
-        });
-        p.on('error', e => {
-          if (done) return; const type = e && e.type;
-          if (type === 'unavailable-id') { try { p.destroy(); } catch (x) { /* gone */ } this.peer = null; this.joinHost().then(() => fin(true), er => fin(false, er)); }
-          else { this.teardown(); fin(false, { code:'upstream_error', type }); }
-        });
-      });
-    }
-    joinHost() {
-      return new Promise((resolve, reject) => {
-        let done = false; const fin = (ok, e) => { if (done) return; done = true; clearTimeout(tm); ok ? resolve() : reject(e); };
-        const tm = setTimeout(() => { this.teardown(); fin(false, { code:'upstream_error' }); }, this.opts.joinMs || 8000);
-        const p = new this.Peer(undefined, this.opts.peerOpts); this.peer = p; this.isHost = false;
-        p.on('error', e => { if (!done) { this.teardown(); fin(false, { code:'upstream_error', type:e && e.type, retryHost:e && e.type === 'peer-unavailable' }); } });
-        p.on('open', () => {
-          const c = p.connect(this.hostId, { serialization:'json' }); this.hostConn = c;
-          c.on('open', () => this.send(c, { t:'hello', uid:this.me, d:this.pres }));
-          c.on('data', m => { if (m && m.t === 'welcome') { this.guestMsg(m); this.setUp(true); fin(true); } else this.guestMsg(m); });
-          c.on('close', () => this.lost());
-          c.on('error', () => this.lost());
-        });
-      });
-    }
-    guestMsg(m) {
-      if (!m || typeof m !== 'object') return;
-      if (m.t === 'welcome' || m.t === 'snap') {
-        const snap = m.pres && typeof m.pres === 'object' ? m.pres : {}; this.map.clear();
-        for (const id in snap) if (size(snap[id]) < 4000) this.map.set(id, id === this.me ? this.pres : snap[id]);
-        if (!this.map.has(this.me)) this.map.set(this.me, this.pres); this.changed();
-      } else if (m.t === 'pres' && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) < 4000) { this.map.set(m.peer, m.d); this.changed(); }
-      else if (m.t === 'gone' && typeof m.peer === 'string') { this.map.delete(m.peer); this.changed(); }
-      else if (m.t === 'emit' && TOPICS[m.topic] && typeof m.peer === 'string' && m.peer !== this.me && size(m.d) <= 2000) this.deliver(m.topic, m.peer, m.d, false);
-    }
-    hostAccept(c) {
-      let uid = null;
-      c.on('data', m => {
-        if (!m || typeof m !== 'object') return;
-        if (m.t === 'hello') {
-          if (uid || typeof m.uid !== 'string' || !/^[a-z0-9]{4,12}$/.test(m.uid) || this.conns.has(m.uid) || m.uid === this.me || this.conns.size >= 11) { try { c.close(); } catch (e) { /* refuse */ } return; }
-          uid = m.uid; this.conns.set(uid, c);
-          if (m.d && size(m.d) < 4000) this.map.set(uid, m.d);
-          const pres = {}; for (const [id, p] of this.map) pres[id] = p;
-          this.send(c, { t:'welcome', pres }); this.changed();
-          this.bcast({ t:'pres', peer:uid, d:this.map.get(uid) || {} }, uid);
-        } else if (!uid) return;
-        else if (m.t === 'pres' && size(m.d) < 4000) { this.map.set(uid, m.d); this.changed(); this.bcast({ t:'pres', peer:uid, d:m.d }, uid); }
-        else if (m.t === 'emit' && TOPICS[m.topic] && size(m.d) <= 2000) { this.deliver(m.topic, uid, m.d, false); this.bcast({ t:'emit', topic:m.topic, peer:uid, d:m.d }, uid); }
-      });
-      const gone = () => { if (!uid || this.conns.get(uid) !== c) return; this.conns.delete(uid); this.map.delete(uid); this.changed(); this.bcast({ t:'gone', peer:uid }); };
-      c.on('close', gone); c.on('error', gone);
-    }
-    /* guest lost the host: keep the room, try again (one of the guests will become the new host) */
-    lost() {
-      if (this.dead || !this.up) return; this.setUp(false); this.teardown();
-      for (const id of Array.from(this.map.keys())) if (id !== this.me) this.map.delete(id); this.changed();
-      this.retry(0);
-    }
-    retry(n) {
-      if (this.dead) return; const wait = (this.opts.retryMin || 500) + Math.random() * (this.opts.retrySpan || 1500) + n * 500;
-      this.timer = setTimeout(() => {
-        if (this.dead) return;
-        this.attempt().then(() => { if (this.dead) return; if (this.isHost) { this.map.set(this.me, this.pres); this.changed(); } else this.send(this.hostConn, { t:'pres', d:this.pres }); }, () => this.retry(Math.min(n + 1, 6)));
-      }, wait);
-    }
-  }
-
-  /* join(code) -> resolves with a room once connected (host or guest); rejects like the Claude room does */
-  async function join(code, opts) {
-    const Peer = (opts && opts.Peer) || root.Peer;
-    if (!Peer) throw { code:'capability_unavailable' };
-    const r = new PeerRoom(Peer, String(code || 'la-rides'), opts);
-    let last = null;
-    for (let i = 0; i < 3; i++) {
-      try { await r.attempt(); return r; } catch (e) { last = e; r.teardown(); if (i < 2) await new Promise(res => setTimeout(res, (opts && opts.joinGap) != null ? opts.joinGap : 400 + Math.random() * 600)); }
-    }
-    r.dead = true; throw last || { code:'upstream_error' };
-  }
-
-  function install() {
-    if (root.claude && typeof root.claude.use === 'function') return;         /* inside Claude: use the real thing */
-    const saveBlob = (filename, data) => { const u = URL.createObjectURL(data), a = document.createElement('a'); a.href = u; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000); };
-    root.claude = { use: async name => name === 'room' ? { join } : name === 'downloads' ? { save: async ({ filename, data }) => saveBlob(filename, data) } : null };
-  }
-  root.__peerRoom = { join, PeerRoom, install };
-  install();
-})(typeof window !== 'undefined' ? window : globalThis);
-
-</script>
 <script>
 (() => {
 'use strict';
@@ -838,8 +681,9 @@ function boxVisible(planes, mn, mx) {
   return true;
 }
 
-const HAND0 = { turn:1, grip:1, brake:1, steer:1 };
-const HANDLING = { arcade:{ turn:1.3, grip:1.25, brake:1.2, steer:1.12 }, standard:HAND0, realistic:{ turn:0.8, grip:0.85, brake:0.9, steer:0.92 } };
+const HAND0 = { turn:1, grip:1, brake:1, steer:1, slide:1 };
+const NOSENS = { steer:1, thr:1, brk:1, wh:1 }, NOWH = { rise:1, cap:null };
+const HANDLING = { arcade:{ turn:1.3, grip:1.25, brake:1.2, steer:1.12, slide:0.5 }, standard:HAND0, realistic:{ turn:0.8, grip:0.85, brake:0.9, steer:0.92, slide:1.5 } };
 /* E-bike physics. Pure module: no DOM, no rendering, testable in node. */
 const G = 9.81;
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
@@ -862,11 +706,27 @@ const BIKES = [
   { id:'mantis', name:'Mantis Pro', cls:'Aggressive e-supermoto', mass:196, force:1900, power:36000, vmax:37.5, brake:9.2, grip:1.1, R:0.385, tire:0.098, wb:1.42, b:0.74, h:0.49, batt:6.0, seat:0.88, bar:1.02, style:'sport', frame:'#1d1f24', accent:'#a6ff00', lift:0.8, price:8000 },
   { id:'apex', name:'Apex GP-E', cls:'High-performance e-motorcycle', mass:232, force:2150, power:52000, vmax:44.0, brake:9.4, grip:1.12, R:0.38, tire:0.1, wb:1.45, b:0.76, h:0.50, batt:9.0, seat:0.86, bar:0.98, style:'sport', frame:'#10459c', accent:'#ffffff' },
 ];
+/* bikes are listed cheapest to most expensive everywhere (Garage, phone, swap spots) */
+const sortBikesByPrice = () => BIKES.sort((a, b) => (a.hidden ? 1e9 : a.price || 0) - (b.hidden ? 1e9 : b.price || 0));
+/* Update 3 bikes: original names for each class the garage asked for (light e-dirt, mid e-dirt, pro enduro, pro motard, retro fat-tire, customs) */
+const mkBike = (from, o) => BIKES.push(Object.assign({}, BIKES.find(b => b.id === from), o));
+mkBike('volt',    { id:'kestrel',  name:'Kestrel L1',     cls:'Light e-dirt bike',          mass:105, force:820,  power:6800,  vmax:20.5, brake:7.4, grip:0.99, batt:1.8, wb:1.22, voice:'buzz',  frame:'#2a2d33', accent:'#ff3b30', lift:0.95, price:2600 });
+mkBike('hornet',  { id:'kestrelx', name:'Kestrel X',      cls:'Tuned light e-dirt bike',    mass:112, force:1000, power:9500,  vmax:24.0, brake:7.8, grip:1.0,  batt:2.2, voice:'buzz',  frame:'#f2f2ee', accent:'#ff3b30', lift:1.0,  price:4200 });
+mkBike('hornet',  { id:'talus',    name:'Talus 3000',     cls:'Mid e-dirt bike',            mass:118, force:1080, power:10800, vmax:25.4, brake:7.9, grip:1.02, batt:2.6, voice:'whine', frame:'#1f6fd1', accent:'#f2f2ee', lift:1.0,  price:4800 });
+mkBike('talon',   { id:'talussp',  name:'Talus Sport',    cls:'Dual-sport e-bike',          mass:124, force:1180, power:12000, vmax:27.6, brake:8.1, grip:1.05, batt:3.2, voice:'whine', frame:'#0d0f13', accent:'#2de0a6', lift:0.95, price:6400 });
+mkBike('talon',   { id:'ridge',    name:'Ridgeline Z',    cls:'Pro e-enduro',               mass:134, force:1250, power:15500, vmax:28.6, brake:8.4, grip:1.09, batt:3.8, voice:'growl', frame:'#e8e8e2', accent:'#1d6bff', lift:0.9,  price:7200 });
+mkBike('mantis',  { id:'mantid',   name:'Mantid RR',      cls:'Pro e-motard',               mass:138, force:1400, power:17500, vmax:29.8, brake:9.0, grip:1.1,  batt:4.2, voice:'growl', frame:'#2b3a0e', accent:'#c6ff2a', lift:0.85, price:8800 });
+mkBike('board',   { id:'cruiser',  name:'Cruiser 73',     cls:'Retro fat-tire e-bike',      mass:98,  force:600,  power:2400,  vmax:13.8, brake:6.5, grip:0.97, batt:1.1, voice:'deep',  tires:'fat', frame:'#7c8a3a', accent:'#f2dfb3', price:1800 });
+mkBike('board',   { id:'scrambler',name:'Cruiser Scrambler',cls:'Fat-tire e-scrambler',     mass:112, force:700,  power:3400,  vmax:15.5, brake:6.8, grip:1.0,  batt:1.4, voice:'deep',  tires:'fat', frame:'#3a2a1c', accent:'#ffb12b', price:2400 });
+mkBike('strip',   { id:'chopper',  name:'Outlaw Chopper', cls:'Custom street e-chopper',    mass:170, force:950,  power:7400,  vmax:21.5, brake:7.2, grip:1.0,  batt:2.8, voice:'deep',  frame:'#9b1c1c', accent:'#ffd24a', price:5600 });
+mkBike('strip',   { id:'pedelec',  name:'Trailpedal E1',  cls:'Pedal-assist e-bike',        mass:34,  force:260,  power:900,   vmax:9.5,  brake:5.8, grip:0.95, batt:0.7, wb:1.12, R:0.34, tire:0.05, seat:0.9, bar:1.04, voice:'whine', pedals:true, style:'street', frame:'#e8e4d8', accent:'#2de0a6', price:900 });
+mkBike('apex',    { id:'phantom',  name:'Phantom 01',     cls:'Custom hyper e-bike',        mass:150, force:1700, power:30000, vmax:34.0, brake:9.0, grip:1.1,  batt:6.5, voice:'turbine', frame:'#0b0b10', accent:'#b04cff', price:15000 });
 /* Gold Admin: unlocked only by a code. About 10x the Apex's stock power, pull and battery (top speed 2x, grip and brakes raised, because 10x those would break the physics and the 2 km map). */
 BIKES.push((() => { const a = BIKES.find(b => b.id === 'apex'); return Object.assign({}, a, { id:'admin', name:'Gold Admin', cls:'Admin prototype', hidden:true, gold:true, noCrash:true, punch:6, price:0, mass:a.mass, force:a.force * 10, power:a.power * 10, vmax:a.vmax * 2, brake:a.brake * 3, grip:1.9, batt:a.batt * 10, frame:'#ffc21a', accent:'#fff1a8' }); })());
 
 /* Sky Hover: a flying bike, same code. Up arrow climbs, Down arrow descends. */
 BIKES.push((() => { const a = BIKES.find(b => b.id === 'admin'); return Object.assign({}, a, { id:'hover', name:'Sky Hover', cls:'Flying bike (code)', fly:true, gold:false, vmax:95, force:36000, frame:'#0f1d33', accent:'#38e8ff' }); })());
+sortBikesByPrice();
 
 /* The arrows own the front wheel; throttle and brake only change speed.
    rise/drop: pitch rate (rad/s) while up/down is held. cap: highest angle allowed.
@@ -896,7 +756,7 @@ function newBikeState(x = 0, z = 0, heading = 0) {
   return { x, z, y:0, psi:heading, v:0, th:0, om:0, lean:0, sway:0, swayV:0, steer:0,
     thr:0, brk:0, fbrk:0, shift:0, stand:false, onehand:0, leg:0,
     air:false, vy:0, spin:0, spinRate:0, airTime:0, crouch:0, hopCharge:0,
-    susF:0, susFV:0, susR:0, susRV:0, wheel:0, batt:1, crashed:false, crashT:0, crashWhy:'',
+    slip:0, susF:0, susFV:0, susR:0, susRV:0, wheel:0, batt:1, crashed:false, crashT:0, crashWhy:'',
     prevShift:0, yankCool:0, scrape:false, skid:0, accel:0, dist:0, stoppie:false, noise:0, t:0 };
 }
 
@@ -926,12 +786,13 @@ function stepBike(s, inp, sp, assist, env, dt) {
   }
 
   // ---- control smoothing (keyboards are on/off; analog inputs pass through quickly)
-  const thrT = s.batt > 0.001 ? (inp.throttle || 0) : 0;
+  const SN = env.sens || NOSENS, WH = env.wh || NOWH;
+  const thrT = s.batt > 0.001 ? clamp((inp.throttle || 0) * SN.thr, 0, 1) : 0;
   s.thr = approach(s.thr, thrT, (thrT > s.thr ? (inp.analog ? 12 : 3.4) * (sp.punch || 1) : (inp.analog ? 14 : 7)) * dt);
-  const brkIn = inp.brake || 0, frontIn = inp.front || 0;
+  const brkIn = clamp((inp.brake || 0) * SN.brk, 0, 1), frontIn = clamp((inp.front || 0) * SN.brk, 0, 1);
   s.brk = approach(s.brk, brkIn, (brkIn > s.brk ? 22 : 16) * dt);
   s.fbrk = approach(s.fbrk, frontIn, (frontIn > s.fbrk ? 10 : 14) * dt);
-  const shiftT = clamp(inp.lean || 0, -1, 1);
+  const shiftT = clamp((inp.lean || 0) * SN.wh, -1, 1);
   s.shift = approach(s.shift, shiftT, 4.2 * dt);
   s.stand = !!inp.stand;
   s.onehand = approach(s.onehand, inp.onehand ? 1 : 0, 4 * dt);
@@ -941,7 +802,8 @@ function stepBike(s, inp, sp, assist, env, dt) {
   const ground = env.ground(s.x, s.z);
   const wet = env.wet || 0;
   const surfGrip = ground.surface === 'sand' ? 0.55 * sp.offroad : ground.surface === 'grass' ? 0.7 * sp.offroad : 1;
-  const mu = 1.0 * sp.grip * surfGrip * (1 - 0.34 * wet);
+  const surfGrip2 = surfGrip * (ground.surface === 'wood' ? 0.9 - 0.12 * wet : ground.surface === 'grass' ? 1 - 0.15 * wet : 1);
+  const mu = 1.0 * sp.grip * surfGrip2 * (1 - 0.34 * wet);
 
   // ---- longitudinal forces
   const v = s.v;
@@ -982,9 +844,10 @@ function stepBike(s, inp, sp, assist, env, dt) {
     const up = Math.max(0, shiftT), down = Math.max(0, -shiftT);
     // past the balance point gravity pulls the front over; short of it, it falls back down
     const gravity = (s.th > 0.1 && Math.abs(v) > 0.8) ? clamp((s.th - geo.balance) * A.drift, -1.3, 1.3) : 0;
-    let omT = gravity + A.rise * (sp.lift || 1) * up - A.drop * down;
+    let omT = gravity + A.rise * WH.rise * (sp.lift || 1) * up - A.drop * down;
     if (s.th < 0.1 || Math.abs(v) < 0.8) omT = Math.min(omT, up > 0 && Math.abs(v) >= 0.8 ? omT : -0.9);
     if (A.cap < 5 && s.th > A.cap) omT = Math.min(omT, -(s.th - A.cap) * 5);
+    if (WH.cap != null && s.th > geo.balance * WH.cap) omT = Math.min(omT, -(s.th - geo.balance * WH.cap) * 6);
     // a quick pop as the front first leaves the ground
     if (shiftT > 0.5 && s.prevShift <= 0.5 && s.th < 0.12 && s.yankCool <= 0) {
       s.om = Math.max(s.om, 1.2); s.yankCool = 0.55; s.susFV -= 1.4; ev.push({ type:'yank' });
@@ -1043,6 +906,12 @@ function stepBike(s, inp, sp, assist, env, dt) {
     yawRate = s.steer * curv * s.v;
     if (onRear) yawRate = s.steer * Math.min(0.85, latMax * 0.5 / Math.max(av, 2)) * Math.sign(s.v || 1) * clamp(av / 2, 0, 1);
     s.psi += yawRate * dt;
+    // sliding: ask for more cornering than the tyres have (fast, wet, loose ground, locked rear wheel) and the back steps out
+    const lat = av * Math.abs(yawRate), lockT = (s.brk > 0.55 && av > 6 && Math.abs(s.steer) > 0.25) ? (s.brk - 0.4) * 4 : 0;
+    const over = Math.max(0, lat - mu * G * (env.hand || HAND0).grip) * 0.4 * clamp((av - 7) / 8, 0, 1) + lockT + (s.thr > 0.8 && !onRear && mu < 0.75 && av > 3 ? Math.abs(s.steer) * (0.75 - mu) * 5 : 0);
+    const slipT = onRear || av < 3 ? 0 : -Math.sign(s.steer || yawRate) * Math.min(4.2, over * (env.hand || HAND0).slide);
+    s.slip = approach(s.slip, slipT, (Math.abs(slipT) > Math.abs(s.slip) ? 7 : 2.4 + mu * 3) * dt);
+    if (Math.abs(s.slip) > 0.05) { s.x += Math.cos(s.psi) * s.slip * dt; s.z -= Math.sin(s.psi) * s.slip * dt; s.v = Math.max(0, s.v - Math.abs(s.slip) * mu * 0.9 * dt) * (s.v >= 0 ? 1 : 0) + Math.min(0, s.v); if (Math.abs(s.slip) > 1.2) s.skid = 1; }
     const leanT = Math.atan(av * yawRate / G) * -1;
     s.lean = approach(s.lean, clamp(leanT, -0.95, 0.95), 9 * dt);
     if (wet > 0.5 && s.brk > 0.8 && Math.abs(s.lean) > 0.5) { crash(s, 'Slid out in the wet', ev); if (s.crashed) return ev; }
@@ -1104,17 +973,26 @@ function stepBike(s, inp, sp, assist, env, dt) {
       const turns = s.spin / (Math.PI * 2);
       const off = Math.abs(turns - Math.round(turns)) * Math.PI * 2;
       const fall = -s.vy;
+      const gb = env.ground(s.x - Math.sin(s.psi) * 0.9, s.z - Math.cos(s.psi) * 0.9), gf = env.ground(s.x + Math.sin(s.psi) * 0.9, s.z + Math.cos(s.psi) * 0.9);
+      const slope = clamp(Math.atan2(gf.y - gb.y, 1.8), -0.8, 0.8), eff = s.th - slope;
       s.susFV -= fall * 0.55; s.susRV -= fall * 0.6;
       if (sp.noCrash) { s.th = Math.max(0, Math.min(s.th, geo.balance * 0.5)); s.om = 0; s.sway = 0; }   // Gold Admin always lands on its wheels
       else {
         if (off > 0.85) { crash(s, 'Landed mid-spin', ev); if (s.crashed) return ev; }
-        if (s.th < -0.5) { crash(s, 'Landed nose first', ev); if (s.crashed) return ev; }
-        if (s.th > geo.balance + 0.45) { crash(s, 'Looped out', ev); if (s.crashed) return ev; }
-        if (fall > 9.5) { crash(s, 'Too big a drop', ev); if (s.crashed) return ev; }
+        if (eff < -0.5) { crash(s, 'Landed nose first', ev); if (s.crashed) return ev; }
+        if (eff > geo.balance + 0.45) { crash(s, 'Looped out', ev); if (s.crashed) return ev; }
+        if (fall > 9.5 + Math.max(0, -slope) * 8) { crash(s, 'Too big a drop', ev); if (s.crashed) return ev; }
       }
-      ev.push({ type:'touchdown', hit:fall, spins:Math.abs(Math.round(turns)), air:s.airTime, th:s.th });
+      // land with the slope, not against it; the wheel that touches first takes the hit, then the bike rocks onto the other
+      const firstRear = eff > 0.12, firstFront = eff < -0.12;
+      const shed = clamp(Math.abs(eff) * 0.9 + (slope > 0.25 ? 0.15 : 0) - (slope < -0.1 ? 0.12 : 0), 0, 0.5);
+      if (!s.invuln) s.v *= 1 - shed * 0.5;
+      if (firstRear) { s.susRV -= fall * 0.25; s.om = -Math.min(2.2, fall * 0.22 + eff * 2); }
+      else if (firstFront) { s.susFV -= fall * 0.25; s.om = Math.min(2.2, fall * 0.2 - eff * 2); }
+      ev.push({ type:'touchdown', hit:fall, spins:Math.abs(Math.round(turns)), air:s.airTime, th:s.th, eff, slope });
       s.spin = 0; s.spinRate = 0; s.vy = 0;
-      if (s.th < 0) { s.th = 0; s.om = 0; } else s.om *= 0.35;
+      if (s.th < 0) { s.th = Math.max(0, s.th + Math.abs(slope) * 0); s.th = 0; if (!firstFront) s.om = 0; } else if (!firstRear) s.om *= 0.35;
+      s.th = Math.max(0, s.th - Math.max(0, slope) * 0.6);
     }
   } else {
     const dy = g2.y - s.y;
@@ -1136,7 +1014,48 @@ function stepBike(s, inp, sp, assist, env, dt) {
   return ev;
 }
 
+
+/* Ragdoll: 15 point masses joined by fixed-length bones (verlet). Indices: 0 head, 1 neck, 2 hip, 3/4 shoulders L/R, 5/6 elbows, 7/8 hands, 9/10 hip joints, 11/12 knees, 13/14 feet */
+const RAG_BONES = [[0,1,0.17],[1,2,0.53],[1,3,0.2],[1,4,0.2],[3,4,0.4],[3,5,0.29],[5,7,0.285],[4,6,0.29],[6,8,0.285],[2,9,0.1],[2,10,0.1],[9,10,0.2],[9,11,0.43],[11,13,0.43],[10,12,0.43],[12,14,0.43],[3,2,0.52],[4,2,0.52],[3,10,0.7],[4,9,0.7],[9,1,0.58],[10,1,0.58]];
+function makeRag(s, mode, sg, sp0) {
+  const f = [Math.sin(s.psi) * sg, Math.cos(s.psi) * sg], l = [Math.cos(s.psi), -Math.sin(s.psi)], y0 = s.y + 0.95;
+  const at = (fw, lf, up) => [s.x + f[0] * fw + l[0] * lf, y0 + up, s.z + f[1] * fw + l[1] * lf];
+  const lean = mode === 'back' ? -0.25 : 0.2;
+  const P = [at(lean + 0.03, 0, 0.68), at(lean, 0, 0.52), at(0, 0, 0), at(lean, 0.185, 0.46), at(lean, -0.185, 0.46), at(lean + 0.25, 0.2, 0.34), at(lean + 0.25, -0.2, 0.34), at(lean + 0.5, 0.17, 0.2), at(lean + 0.5, -0.17, 0.2), at(0, 0.095, -0.02), at(0, -0.095, -0.02), at(0.38, 0.12, -0.2), at(0.38, -0.12, -0.2), at(0.28, 0.12, -0.6), at(0.28, -0.12, -0.6)];
+  const dt = 1 / 60, vf = mode === 'back' ? 0.35 : 0.88, sp1 = sp0 * vf, om = (mode === 'back' ? -1 : 1) * (1.4 + Math.min(3.5, sp0 * 0.16)), sw = (Math.cos(s.t * 7.3) > 0 ? 1 : -1) * Math.min(2.2, 0.4 + sp0 * 0.07);
+  const rg = new Float32Array(45), rgp = new Float32Array(45);
+  P.forEach((p, i) => {
+    const h = p[1] - y0, vx = f[0] * (sp1 + om * h) + l[0] * sw * h, vz = f[1] * (sp1 + om * h) + l[1] * sw * h, vy = 1.4 + Math.min(3, sp0 * 0.16) + Math.max(0, h) * 1.2 * (mode === 'back' ? 0.3 : 1);
+    rg[i*3] = p[0]; rg[i*3+1] = p[1]; rg[i*3+2] = p[2]; rgp[i*3] = p[0] - vx * dt; rgp[i*3+1] = p[1] - vy * dt; rgp[i*3+2] = p[2] - vz * dt;
+  });
+  return { rg, rgp };
+}
+function stepRag(r, env, dt, ev) {
+  const rg = r.rg, rgp = r.rgp, n = 15, h = Math.min(dt, 1 / 30);
+  let hit = false;
+  for (let i = 0; i < n; i++) {
+    const o = i * 3, vx = (rg[o] - rgp[o]) * 0.997, vy = (rg[o+1] - rgp[o+1]) * 0.997, vz = (rg[o+2] - rgp[o+2]) * 0.997;
+    rgp[o] = rg[o]; rgp[o+1] = rg[o+1]; rgp[o+2] = rg[o+2];
+    rg[o] += vx; rg[o+1] += vy - G * h * h; rg[o+2] += vz;
+  }
+  for (let it = 0; it < 6; it++) {
+    for (const [a, b, L] of RAG_BONES) {
+      const ia = a * 3, ib = b * 3, dx = rg[ib] - rg[ia], dy = rg[ib+1] - rg[ia+1], dz = rg[ib+2] - rg[ia+2], d = Math.hypot(dx, dy, dz) || 1e-6, k = (d - L) / d * 0.5;
+      rg[ia] += dx * k; rg[ia+1] += dy * k; rg[ia+2] += dz * k; rg[ib] -= dx * k; rg[ib+1] -= dy * k; rg[ib+2] -= dz * k;
+    }
+    for (let i = 0; i < n; i++) {
+      const o = i * 3, rad = i === 0 ? 0.12 : 0.07, gy = env.ground(rg[o], rg[o+2]).y + rad;
+      if (rg[o+1] < gy) { const vx = rg[o] - rgp[o], vz = rg[o+2] - rgp[o+2], vy = rg[o+1] - rgp[o+1]; rg[o+1] = gy; rgp[o+1] = gy + Math.min(0.25, -vy) * 0.25 * (i === 0 ? 1 : 0.6); rgp[o] = rg[o] - vx * 0.86; rgp[o+2] = rg[o+2] - vz * 0.86; if (-vy > 0.12) hit = true; }
+      if (it === 0) { const w = env.collide(rg[o], rg[o+2], 0.12, rg[o+1]); if (w && !w.broken) { const d = Math.min(0.3, w.depth || 0.05); rg[o] += w.nx * d; rg[o+2] += w.nz * d; const vx = rg[o] - rgp[o], vz = rg[o+2] - rgp[o+2], vn = vx * w.nx + vz * w.nz; if (vn < 0) { rgp[o] += vn * w.nx * 1.35; rgp[o+2] += vn * w.nz * 1.35; if (i === 2 && -vn / h > 1.5) ev.push({ type:'bump', hit:-vn / h, rider:true }); } } }
+    }
+  }
+  const hx = rg[6], hy = rg[7], hz = rg[8];
+  r.vx = (hx - r.x) / dt; r.vz = (hz - r.z) / dt; r.vy = (hy - r.y) / dt; r.x = hx; r.y = hy; r.z = hz; r.grd = r.y < env.ground(hx, hz).y + 0.3;
+  r.hits = r.hits || 0;
+}
+
 function stepRider(s, env, dt, ev) {
+  if (s.rider.rg) return stepRag(s.rider, env, dt, ev);
   const r = s.rider, g = env.ground(r.x, r.z), gy = g.y + 0.17;
   r.vy -= G * dt; r.x += r.vx * dt; r.z += r.vz * dt; r.y += r.vy * dt;
   const h = env.collide(r.x, r.z, 0.3, r.y);
@@ -1193,14 +1112,17 @@ function crash(s, why, ev) {
   s.rider = { x:s.x + Math.sin(s.psi) * sg * 0.2, z:s.z + Math.cos(s.psi) * sg * 0.2, y:s.y + 0.95,
     vx:Math.sin(s.psi) * sg * sp0 * 0.85, vz:Math.cos(s.psi) * sg * sp0 * 0.85, vy:1.2 + Math.min(3.5, sp0 * 0.2),
     tum:0, tumV:(Math.cos(s.t * 7.3) > 0 ? 1 : -1) * (3 + Math.min(8, sp0 * 0.5)), yaw:s.psi, grd:false, hits:0 };
+  s.crashMode = /Looped|loop/i.test(why) || (s.th > 0.6 && !/nose/i.test(why)) ? 'back' : /nose|front|Hit by|Too big/i.test(why) ? 'front' : 'side';
+  s.crashTh = s.th; s.rider.rag = true; Object.assign(s.rider, makeRag(s, s.crashMode, sg, sp0));
   ev.push({ type:'crash', why, speed:Math.abs(s.v) });
 }
 
 
+const CHAIN_PITCH = 0.05;
 let PLATE_SOURCE = null;
 /* Procedural vehicles, bikes and people. */
 const CAR_PAINTS = ['#d8dadd','#15171b','#8c9096','#b3161d','#1d4f9e','#e8e4da','#0f6b57','#c98a12','#5b2a86','#2b6f8a','#7a1f2b'];
-const CAR_DIMS = { sedan:[4.7,1.88], suv:[4.8,2.0], sport:[4.4,1.96], lowrider:[5.4,1.96], pickup:[5.3,2.02], hatch:[4.0,1.8], taxi:[4.7,1.88], bus:[11,2.6] };
+const CAR_DIMS = { sedan:[4.7,1.88], suv:[4.8,2.0], sport:[4.4,1.96], lowrider:[5.4,1.96], pickup:[5.3,2.02], hatch:[4.0,1.8], taxi:[4.7,1.88], bus:[11,2.6], police:[4.7,1.88], ambulance:[4.8,2.0] };
 const CAR_SHAPES = {
   sedan:  { body:[[-2.35,.42],[-2.32,.95],[-1.5,1.04],[1.05,.98],[2.2,.82],[2.35,.55],[2.3,.32],[-2.3,.32]], cab:[[-1.55,1.0],[-.95,1.46],[.4,1.46],[1.15,.97]], roof:[-.98,.43,1.46], wz:1.45, wr:.34 },
   taxi:   { body:[[-2.35,.42],[-2.32,.95],[-1.5,1.04],[1.05,.98],[2.2,.82],[2.35,.55],[2.3,.32],[-2.3,.32]], cab:[[-1.55,1.0],[-.95,1.46],[.4,1.46],[1.15,.97]], roof:[-.98,.43,1.46], wz:1.45, wr:.34 },
@@ -1210,6 +1132,7 @@ const CAR_SHAPES = {
   pickup: { body:[[-2.65,.5],[-2.65,1.12],[2.45,1.1],[2.65,.9],[2.65,.45],[-2.6,.42]], cab:[[-.35,1.1],[-.25,1.85],[1.05,1.85],[1.65,1.1]], roof:[-.28,1.08,1.85], wz:1.65, wr:.4 },
   hatch:  { body:[[-2.0,.45],[-1.98,1.0],[.85,.98],[1.9,.8],[2.0,.5],[1.95,.32],[-1.95,.32]], cab:[[-1.95,.98],[-1.55,1.5],[.3,1.5],[1.0,.96]], roof:[-1.58,.33,1.5], wz:1.25, wr:.32 },
 };
+CAR_SHAPES.police = CAR_SHAPES.sedan; CAR_SHAPES.ambulance = CAR_SHAPES.suv;
 function buildCar(m, type, color, detailed = true) {
   const [L, W] = CAR_DIMS[type], paint = color || '#ffffff', o = color ? { spec:150 } : { spec:150, tint:1 };
   const wheel = (x, z, r, white) => {
@@ -1246,6 +1169,8 @@ function buildCar(m, type, color, detailed = true) {
     for (const z of [-S.wz, S.wz]) for (const x of [-hw + 0.12, hw - 0.12]) { if (detailed) m.style('#08090a').tube([x - 0.12, S.wr, z], [x + 0.115, S.wr, z], S.wr + 0.08, S.wr + 0.08, 10); wheel(x, z, S.wr, lifted); }
     if (lifted) { m.style('#dfe3e8', 0, { spec:240 }); for (const s of [-1, 1]) m.box(s*hw, 0.56, 0, 0.03, 0.06, L - 0.5); m.box(0, 0.34, L/2, W*0.9, 0.14, 0.12); m.box(0, 0.34, -L/2, W*0.9, 0.14, 0.12); }
     if (type === 'taxi') { m.style('#fff2b0', 0, { night:200 }).box(0, ry + 0.17, -0.25, 0.7, 0.2, 0.28); m.style('#101010').box(0, 0.62, 0, W + 0.012, 0.12, 2.6); }
+    if (type === 'police') { m.style('#0f1115').box(0, 0.64, 0, W + 0.012, 0.3, 2.9); m.style('#ff2a2a', 0, { night:230 }).box(-0.26, ry + 0.12, -0.2, 0.46, 0.1, 0.2); m.style('#2a55ff', 0, { night:230 }).box(0.26, ry + 0.12, -0.2, 0.46, 0.1, 0.2); m.style(paint, 0, o); }
+    if (type === 'ambulance') { m.style('#c8161d').box(0, 0.86, 0, W + 0.012, 0.16, L - 0.4); m.style('#ff2a2a', 0, { night:230 }).box(-0.32, ry + 0.12, 0.1, 0.5, 0.1, 0.22); m.style('#2a55ff', 0, { night:230 }).box(0.32, ry + 0.12, 0.1, 0.5, 0.1, 0.22); m.style(paint, 0, o); }
     if (type === 'pickup') { m.style('#1b1c1f').box(0, 1.125, -1.5, W - 0.25, 0.03, 2.1); m.style(paint, 0, o); for (const s of [-1,1]) m.box(s*(hw - 0.1), 1.2, -1.5, 0.12, 0.2, 2.2); m.box(0, 1.2, -2.58, W - 0.1, 0.2, 0.12); }
     if (type === 'sport') { m.style('#141518').box(0, 1.04, -1.98, W - 0.3, 0.05, 0.32); for (const s of [-0.6, 0.6]) m.box(s, 0.96, -1.98, 0.07, 0.14, 0.12); }
     m.style('#0c0d0f').box(0, 0.52, L/2 - 0.005, W*0.46, 0.18, 0.06);
@@ -1274,11 +1199,11 @@ function buildBike(sp, c) {
   const meshes = {};
   const wheel = (rear) => {
     const m = new MeshBuilder();
-    m.style('#0d0e0f', 0, { spec:18 }).torus([0,0,0], R - T*0.62, T*0.62, 'x', 28, 8, st === 'sport' ? 1.25 : 1.12);
+    m.style('#0d0e0f', 0, { spec:18 }).torus([0,0,0], R - T*0.62, T*0.62, 'x', 40, 8, st === 'sport' ? 1.25 : 1.12);
     if (c.tires === 'knobby') for (let i = 0; i < 26; i++) { const a = i/26*6.2832; m.push(); M4.rotX(m.m, a); for (const x of [-T*0.4, T*0.4]) m.box(x, R - 0.004, (x > 0 ? 0.015 : -0.015), T*0.5, 0.035, 0.035, 0, false); m.pop(); }
-    else if (c.tires !== 'slick') m.style('#1c1d1f').torus([0,0,0], R - 0.012, 0.014, 'x', 28, 5, 2.4);
-    if (c.tires === 'fat') m.style('#c8a46a').torus([0,0,0], R - T*0.95, 0.008, 'x', 28, 4, T*130);
-    m.style(wheelC, 0, { spec:200 }).torus([0,0,0], R - T*1.3, 0.022, 'x', 28, 6, 1.7);
+    else if (c.tires !== 'slick') m.style('#1c1d1f').torus([0,0,0], R - 0.012, 0.014, 'x', 40, 5, 2.4);
+    if (c.tires === 'fat') m.style('#c8a46a').torus([0,0,0], R - T*0.95, 0.008, 'x', 40, 4, T*130);
+    m.style(wheelC, 0, { spec:200 }).torus([0,0,0], R - T*1.3, 0.022, 'x', 40, 6, 1.7);
     m.style('#8f959c', 0, { spec:220 });
     if (st === 'sport' || st === 'street') for (let i = 0; i < 6; i++) { const a = i/6*6.2832; m.style(wheelC, 0, { spec:200 }).tube([0, Math.cos(a)*0.05, Math.sin(a)*0.05], [0, Math.cos(a+0.2)*(R-T*1.35), Math.sin(a+0.2)*(R-T*1.35)], 0.022, 0.013, 5, false); }
     else for (let i = 0; i < 18; i++) { const a = i/18*6.2832, s = i%2 ? 1 : -1; m.tube([s*0.055, Math.cos(a)*0.05, Math.sin(a)*0.05], [0, Math.cos(a+s*0.55)*(R-T*1.3), Math.sin(a+s*0.55)*(R-T*1.3)], 0.0045, 0.0045, 3, false); }
@@ -1303,8 +1228,8 @@ function buildBike(sp, c) {
     m.tube([x, 0.32, wb*0.58], [x, 0.3, wb*0.38], 0.025, 0.025, 6); m.tube([x, 0.3, wb*0.38], pivot.map((v,i) => i ? v : x), 0.025, 0.025, 6);
     m.tube([x, seatY-0.15, wb*0.4], [s*0.07, seatY-0.09, -0.04], 0.022, 0.018, 6);
     metal(); m.tube([x, pivot[1], pivot[2]], [s*0.07, seatY-0.12, 0.06], 0.016, 0.016, 6);
-    m.tube([s*0.08, peg[1], peg[2]], [s*(peg[0]+0.04), peg[1], peg[2]], 0.016, 0.016, 6);
-    m.style('#9aa0a8', 0, { spec:220 }).box(s*(peg[0]+0.015), peg[1]+0.015, peg[2], 0.1, 0.025, 0.07);
+    if (!sp.pedals) { m.tube([s*0.08, peg[1], peg[2]], [s*(peg[0]+0.04), peg[1], peg[2]], 0.016, 0.016, 6);
+    m.style('#9aa0a8', 0, { spec:220 }).box(s*(peg[0]+0.015), peg[1]+0.015, peg[2], 0.1, 0.025, 0.07); }
   }
   // battery and motor
   const bz0 = wb*0.40, bz1 = head[2]-0.04, by1 = seatY - 0.09;
@@ -1315,6 +1240,15 @@ function buildBike(sp, c) {
   acc().tube([0.095, 0.36, wb*0.43], [0.108, 0.36, wb*0.43], 0.065, 0.055, 14); m.tube([-0.108, 0.36, wb*0.43], [-0.095, 0.36, wb*0.43], 0.05, 0.065, 14);
   // chain
   m.style('#5b5e64', 0, { spec:140 }); m.tube([-0.075, 0.36+0.05, wb*0.43], [-0.075, R+R*0.4, 0], 0.01, 0.01, 4); m.tube([-0.075, 0.36-0.05, wb*0.43], [-0.075, R-R*0.4, 0], 0.01, 0.01, 4);
+  // pedals: unit-length crank arm and a flat pedal, placed by drawBike
+  if (sp.pedals) { meshes.arm = new MeshBuilder(); meshes.arm.style('#b8bdc4', 0, { spec:230 }).tube([0,0,0], [0,0,1], 0.016, 0.014, 6);
+    meshes.pedal = new MeshBuilder(); meshes.pedal.style('#1a1c20', 0, { spec:60 }).box(0, 0, 0, 0.1, 0.022, 0.1); meshes.pedal.style('#8f959c', 0, { spec:200 }).tube([-0.04, 0, 0], [0, 0, 0], 0.01, 0.01, 5); }
+  // moving chain links (two runs, slid along their length by the wheel in drawBike)
+  { const runs = [[[-0.075, 0.36+0.05, wb*0.43], [-0.075, R+R*0.4, 0]], [[-0.075, 0.36-0.05, wb*0.43], [-0.075, R-R*0.4, 0]]];
+    meshes.chainA = new MeshBuilder(); meshes.chainB = new MeshBuilder();
+    [meshes.chainA, meshes.chainB].forEach((mb, k) => { const [a, b] = runs[k], d = V.sub(b, a), len = Math.hypot(d[0], d[1], d[2]), u = V.mul(d, 1/len);
+      mb.style('#a5a9b0', 0, { spec:200 });
+      for (let q = -1; q * CHAIN_PITCH < len; q++) { const t0 = Math.max(0, q * CHAIN_PITCH), t1 = Math.min(len, q * CHAIN_PITCH + CHAIN_PITCH * 0.55); if (t1 > t0) mb.tube(V.add(a, V.mul(u, t0)), V.add(a, V.mul(u, t1)), 0.0125, 0.0125, 4, false); } }); }
   // controller wiring
   m.style('#e0531a'); m.tube([0.07, 0.45, wb*0.5], [0.1, 0.58, wb*0.58], 0.009, 0.009, 5); m.tube([0.1, 0.58, wb*0.58], [0.03, head[1]-0.08, head[2]-0.03], 0.009, 0.009, 5);
   // seat
@@ -1405,6 +1339,16 @@ function buildBike(sp, c) {
   if (st === 'dirt' || st === 'enduro' || st === 'mx') { const fy = R*2 + 0.07; f.prism([[at(fy)-0.2, fy-0.03],[at(fy)+0.08, fy+0.035],[wb+0.34, fy-0.03],[wb+0.33, fy-0.055],[at(fy)+0.06, fy+0.0],[at(fy)-0.2, fy-0.06]], 0.082); }
   else for (let i = 0; i < 6; i++) { const a0 = -0.65 + i*0.28, a1 = a0 + 0.29, rr = R + 0.045; f.quad([-0.075, R+Math.cos(a0)*rr, wb+Math.sin(a0)*rr], [0.075, R+Math.cos(a0)*rr, wb+Math.sin(a0)*rr], [0.075, R+Math.cos(a1)*rr, wb+Math.sin(a1)*rr], [-0.075, R+Math.cos(a1)*rr, wb+Math.sin(a1)*rr], [0, Math.cos(a0), Math.sin(a0)]); }
 
+  { // signature parts so the Update 3 bikes are not just recolours
+    const raw = meshes.frame, g = new Proxy(raw, { get: (t, k) => typeof t[k] === 'function' ? (...a) => { const r = t[k](...a); return r === undefined || r === t ? g : r; } : t[k] }), id = sp.id, sY = seatY, W2 = wb;
+    if (id === 'kestrel' || id === 'kestrelx') { g.style('#15171b', 0, { spec:90 }).box(0, 0.5, W2 * 0.45, 0.17, 0.3, 0.52); g.style(accent, 0, { glow:60, night:200 }).box(0, 0.5, W2 * 0.45 + 0.27, 0.12, 0.05, 0.02); if (id === 'kestrelx') g.style(accent).box(0, 0.82, 0.1, 0.12, 0.03, 0.4); }
+    else if (id === 'talus' || id === 'talussp') { g.style('#f2f2ee', 0, { spec:60 }); for (const x of [-0.13, 0.13]) g.box(x, 0.74, W2 * 0.3, 0.025, 0.22, 0.26); g.style(accent).box(0, 0.78, -0.25, 0.16, 0.035, 0.45); if (id === 'talussp') g.style('#0d0f13', 0, { spec:120 }).box(0, 0.98, W2 - 0.2, 0.3, 0.24, 0.18); }
+    else if (id === 'ridge') { g.style('#ffffff', 0, { spec:40 }).box(0, 1.0, W2 - 0.18, 0.3, 0.26, 0.025); g.style(accent).box(0, 1.0, W2 - 0.195, 0.2, 0.16, 0.01); for (const x of [-0.4, 0.4]) g.style('#15171b').box(x, barY + 0.02, W2 - 0.34, 0.03, 0.14, 0.2); }
+    else if (id === 'mantid') { g.style(frameC, 0, { spec:150 }).box(0, 0.9, W2 - 0.22, 0.32, 0.36, 0.2); g.style('#0b0c0e').box(0, 0.94, W2 - 0.11, 0.2, 0.16, 0.02); g.style(accent).box(0, 0.76, W2 - 0.22, 0.34, 0.03, 0.22); }
+    else if (id === 'cruiser' || id === 'scrambler') { g.style('#3a2a1c', 0, { spec:60 }).box(0, sY + 0.02, 0.18, 0.3, 0.07, 0.95); g.style('#9aa0a8', 0, { spec:200 }).box(0, sY + 0.1, -0.3, 0.34, 0.03, 0.3).tube([-0.14, sY, -0.3], [-0.14, 0.45, -0.3], 0.012, 0.012, 5).tube([0.14, sY, -0.3], [0.14, 0.45, -0.3], 0.012, 0.012, 5); if (id === 'scrambler') g.style('#15171b').box(0, 0.98, W2 - 0.2, 0.22, 0.22, 0.12); }
+    else if (id === 'chopper') { g.style('#d8dde3', 0, { spec:240 }).box(0, 0.76, W2 * 0.55, 0.24, 0.2, 0.52); g.style('#9aa0a8', 0, { spec:230 }).tube([0, sY, 0.0], [0, sY + 0.52, -0.12], 0.014, 0.014, 6).tube([0, sY + 0.52, -0.12], [0.2, sY + 0.5, -0.1], 0.012, 0.012, 5).tube([0, sY + 0.52, -0.12], [-0.2, sY + 0.5, -0.1], 0.012, 0.012, 5); }
+    else if (id === 'phantom') { g.style('#0b0b10', 0, { spec:200 }).box(0, 0.62, W2 * 0.5, 0.34, 0.3, W2 * 0.62); g.style(accent, 0, { glow:90, night:255 }).box(0, 0.4, W2 * 0.5, 0.3, 0.04, W2 * 0.55).box(0, 0.74, W2 - 0.08, 0.26, 0.03, 0.04); }
+  }
   if (sp.fly) {   // wings and glowing thruster rings
     const g = meshes.frame, zc = wb * 0.5;
     g.style('#0b1220', 0, { spec:140 }).box(0, 0.6, zc, 1.9, 0.035, 0.55, 0, false);
@@ -1412,7 +1356,7 @@ function buildBike(sp, c) {
     for (const sx of [-0.95, 0.95]) { g.torus([sx, 0.58, zc], 0.2, 0.03, 'y', 18, 6); g.box(sx, 0.6, zc, 0.06, 0.05, 0.56, 0, false); }
     g.torus([0, 0.2, wb * 0.5], 0.3, 0.03, 'y', 20, 6);
   }
-  return { meshes, geo:{ R, wb, head, grip, peg, pivot, seatY, shockTop:[0, seatY-0.13, wb*0.32], shockBot:[0, pivot[1]-0.02, pivot[2]-0.15], style:st } };
+  return { meshes, geo:{ R, wb, head, grip, peg, pivot, seatY, pedals:!!sp.pedals, bb:[0, 0.36, wb*0.43], chainRuns:[[[-0.075, 0.41, wb*0.43], [-0.075, R+R*0.4, 0]], [[-0.075, 0.31, wb*0.43], [-0.075, R-R*0.4, 0]]], shockTop:[0, seatY-0.13, wb*0.32], shockBot:[0, pivot[1]-0.02, pivot[2]-0.15], style:st } };
 }
 
 /* ---------- people ---------- */
@@ -1487,6 +1431,7 @@ const SPAWNS = [
   { name:'LA River Path',          x:917,  z:250,    psi:0 },
   { name:'Rooftop Plaza',          x:945,  z:36,     psi:0 },
   { name:'Underground Garage',    x:905,  z:775,    psi:Math.PI / 2 },
+  { name:'Shop Row',               x:914,  z:196,    psi:0 },
 ];
 /* Timed courses: ride the gates in order. r = gate radius (m). start = where you are placed. */
 const COURSES = [
@@ -1532,7 +1477,7 @@ function streetAt(x, z) {
 function winBand(nxv, fx, fz) { const u = Math.abs(nxv) > 0.5 ? fz : fx, k = ((u / 5) % 1 + 1) % 1; return k < 0.6; }
 class World {
   constructor() {
-    this.chunks = new Map(); this.hash = new Map(); this.glass = []; this.ramps = []; this.plats = []; this.pads = []; this.rings = []; this.fx = []; this.signals = []; this.chargers = [];
+    this.chunks = new Map(); this.hash = new Map(); this.glass = []; this.ramps = []; this.plats = []; this.pads = []; this.rings = []; this.spots = []; this.fx = []; this.signals = []; this.chargers = [];
     this.lots = []; this.mapShapes = []; this.pedBlocks = [];
     this.rand = rng(20261);
   }
@@ -1912,6 +1857,32 @@ class World {
     this.enterable(938, 38, 956, 66, 944, 950, '#d9a066', 3, 'cafe');
     this.enterable(915, 76, 929, 108, 919, 925, '#7f93a6', 4, 'workshop');
   }
+  /* Shop Row south of the plaza: bike shop, clothing store, convenience store, charging canopy, benches. Press F near a marked spot. */
+  shopRow() {
+    const Z0 = 207, Z1 = 223;
+    this.enterable(902, Z0, 926, Z1, 911, 917, '#6f8fb0', 4, 'bike');
+    this.enterable(930, Z0, 954, Z1, 939, 945, '#d27aa8', 5, 'clothes');
+    this.enterable(958, Z0, 986, Z1, 968, 974, '#e0c36a', 6, 'store');
+    this.spots.push({ x:914, z:Z1 - 3, r:4.5, kind:'bike', label:'Bike shop: repair and garage' }, { x:942, z:Z1 - 3, r:4.5, kind:'clothes', label:'Clothing store: change outfit' }, { x:972, z:Z1 - 3, r:4.5, kind:'vend', price:5, label:'Buy a snack', what:'Snack' }, { x:984, z:Z0 + 7, r:3, kind:'vend', price:3, label:'Vending machine: cold drink', what:'Cold drink' });
+    // charging canopy in front of the store
+    const cm = this.B(975, 201); cm.style('#e8e6df', K.PLAIN).box(975, 4.9, 201, 32, 0.5, 11); cm.style('#0f5a35', K.PLAIN).box(975, 4.55, 195.6, 32, 0.5, 0.2); cm.style('#d8ffe6', 0, { glow:90, night:200 }); for (const x of [966, 975, 984]) cm.box(x, 4.62, 201, 0.6, 0.06, 8);
+    for (const x of [960.5, 989.5]) for (const z of [196.5, 205.5]) { cm.style('#9aa0a8', K.PLAIN).box(x, 2.3, z, 0.6, 4.6, 0.6); this.wall(x - 0.3, z - 0.3, x + 0.3, z + 0.3, 0, 4.6, '#9aa0a8', 'a canopy post'); }
+    for (const x of [965, 972, 979, 986]) { cm.style('#2a2f36').box(x, 0.95, 200.5, 0.9, 1.7, 0.7); cm.style('#8ff0b0', 0, { glow:70, night:200 }).box(x, 1.45, 200.1, 0.5, 0.4, 0.1); this.box(x - 0.45, 200.15, x + 0.45, 200.85, 1.8, 'a charger'); this.pool(x, 198.8, 2.4, [0.1, 1.0, 0.45], 0.5, 0.2); this.spots.push({ x, z:198.8, r:3, kind:'charge', price:2, label:'Fast charger: full battery' }); }
+    this.sign(975, 5.9, 195.4, 14, 2.6, 0, this.uv.board[6], 150);
+    // benches
+    for (const [x, z] of [[906, 204], [934, 204], [956, 211]]) { const bm = this.B(x, z); bm.style('#7a5233', K.PLAIN).box(x, 0.45, z, 2.4, 0.1, 0.6).box(x, 0.8, z + 0.3, 2.4, 0.5, 0.08); bm.style('#2a2d33', K.PLAIN).box(x - 1, 0.22, z, 0.1, 0.44, 0.5).box(x + 1, 0.22, z, 0.1, 0.44, 0.5); this.box(x - 1.2, z - 0.3, x + 1.2, z + 0.4, 0.5, 'a bench'); this.spots.push({ x, z:z - 1.2, r:2.6, kind:'bench', label:'Bench: sit and rest' }); }
+    // neighbourhood shops on free lots (found by scanning the finished map); each is a small enterable store
+    const LOTS = [[-844.6, -124, 'clothes', 5, 'Santa Monica'], [-462.6, -418, 'clothes', 5, 'Beverly Hills'], [-118, -544.6, 'store', 6, 'Sunset'], [245.4, -642, 'store', 3, 'Hollywood'], [-108, -350.6, 'clothes', 5, 'Melrose'], [610.6, -160, 'store', 6, 'Downtown'], [840.6, 26, 'store', 3, 'Skid Row'], [66, 883.4, 'bike', 4, 'Long Beach'], [174, 607.4, 'store', 6, 'Compton']];
+    LOTS.forEach(([lx, lz, kind, board, where], i) => this.later(lx + 13, lz + 9, 4100 + i, () => {
+      this.enterable(lx + 3, lz + 2, lx + 23, lz + 16, lx + 11, lx + 17, ['#6f8fb0', '#d27aa8', '#e0c36a'][i % 3], board, kind);
+      const sx = lx + 14, sz = lz + 13;
+      if (kind === 'bike') this.spots.push({ x:sx, z:sz, r:4.5, kind:'bike', label:where + ' bike shop: repair and garage' });
+      else if (kind === 'clothes') this.spots.push({ x:sx, z:sz, r:4.5, kind:'clothes', label:where + ' clothing store: change outfit' });
+      else this.spots.push({ x:sx, z:sz, r:4.5, kind:'vend', price:5, label:where + ' corner store: buy a snack', what:'Snack' }, { x:lx + 21.4, z:lz + 8.5, r:3, kind:'vend', price:3, label:'Vending machine: cold drink', what:'Cold drink' });
+    }));
+    // plaza shops get their own spots too
+    this.spots.push({ x:947, z:63.5, r:4.5, kind:'vend', price:4, label:'Cafe: buy a coffee', what:'Coffee' }, { x:922, z:105, r:4.5, kind:'bike', label:'Workshop: repair and garage' });
+  }
   /* a small building with a door gap in its south wall that you can ride straight into */
   enterable(x0, z0, x1, z1, d0, d1, col, board, kind) {
     const H = 3.4, cx = (x0 + x1) / 2, cz = (z0 + z1) / 2, m = this.B(cx, cz);
@@ -1923,6 +1894,12 @@ class World {
     if (kind === 'cafe') {
       for (const [x, z] of [[x0 + 4, z0 + 6], [x1 - 4, z0 + 6], [x0 + 4, z0 + 13], [x1 - 4, z0 + 13]]) { m.style('#e9e2d2', K.PLAIN).box(x, 0.45, z, 1.3, 0.1, 1.3); m.style('#5d5a55', K.PLAIN).box(x, 0.28, z, 0.2, 0.3, 0.2); this.box(x - 0.65, z - 0.65, x + 0.65, z + 0.65, 0.8, 'a table'); }
       m.style('#d6403c', K.PLAIN).box(cx, 1.6, z1 - 0.7, 3, 0.8, 0.3);
+    } else if (kind === 'clothes') {
+      for (const [x, z, c] of [[x0 + 4, z0 + 7, '#e8438f'], [x0 + 4, z0 + 12, '#3fa7e8'], [x1 - 4, z0 + 7, '#f2c230'], [x1 - 4, z0 + 12, '#7be08a']]) { m.style('#9aa0a8', K.PLAIN).box(x, 1.0, z, 3.2, 0.06, 0.06).box(x - 1.5, 0.5, z, 0.06, 1.0, 0.06).box(x + 1.5, 0.5, z, 0.06, 1.0, 0.06); m.style(c, K.PLAIN); for (let k = -1.2; k <= 1.2; k += 0.4) m.box(x + k, 0.6, z, 0.28, 0.75, 0.1); this.box(x - 1.7, z - 0.3, x + 1.7, z + 0.3, 1.2, 'a clothes rack'); }
+      m.style('#2a2d33', K.PLAIN).box(cx, 1.5, z0 + 1.2, 1.6, 2.4, 0.1);
+    } else if (kind === 'store') {
+      for (const z of [z0 + 8, z0 + 13]) { m.style('#cfd4da', K.PLAIN).box(cx - 2, 0.9, z, 9, 1.8, 0.7); m.style('#e0553b', K.PLAIN).box(cx - 2, 1.2, z - 0.36, 8.6, 0.12, 0.05).box(cx - 2, 0.7, z - 0.36, 8.6, 0.12, 0.05); this.box(cx - 6.6, z - 0.4, cx + 2.6, z + 0.4, 1.8, 'a shelf'); }
+      m.style('#2d6fd6', K.PLAIN).box(x1 - 1.6, 1.0, z0 + 7, 1.4, 2.0, 0.9); m.style('#f4f4f4', 0, { glow:80, night:200 }).box(x1 - 1.6, 1.2, z0 + 6.52, 1.0, 1.0, 0.05); this.box(x1 - 2.3, z0 + 6.5, x1 - 0.9, z0 + 7.5, 2.0, 'a vending machine');
     } else {
       m.style('#d98b2b', K.PLAIN).box(x0 + 3, 0.5, cz - 2, 3.4, 0.2, 1.2).box(x0 + 3, 0.25, cz - 2, 3.0, 0.3, 0.9); this.box(x0 + 1.3, cz - 2.6, x0 + 4.7, cz - 1.4, 0.9, 'a workbench');
       m.style('#222428', K.PLAIN); for (const [x, z] of [[x1 - 3, z0 + 6], [x1 - 3, z0 + 8], [x1 - 3, z0 + 10]]) { m.box(x, 0.35, z, 1.2, 0.5, 1.2); this.box(x - 0.6, z - 0.6, x + 0.6, z + 0.6, 0.6, 'a tire stack'); }
@@ -1947,6 +1924,12 @@ class World {
     m.style('#fff1c9', 0, { glow:90, night:200 }); for (const x of [938, 958, 978]) for (const z of [740, 775, 812]) m.box(x, CY - 0.05, z, 8, 0.06, 0.5);
     for (const [x, z, a] of [[938, 752, 0], [952, 752, 0], [972, 800, Math.PI], [986, 800, Math.PI], [938, 800, Math.PI], [972, 752, 0]]) this.parkedCar(x, z, a + Math.PI / 2 * 0);
     this.sign(910.2, 3.4, 775, 9, 2.4, -Math.PI/2, this.uv.board[6], 150);
+    // your own bikes are parked along the north wall (drawn by the game); F next to one to swap to it
+    this.garageSlots = []; for (let i = 0; i < 27; i++) { const sx = 930 + i * 2.4; this.garageSlots.push({ x:sx, z:730.6 }); this.spots.push({ x:sx, z:733.6, r:1.4, y:FY, kind:'swap', slot:i, label:'Empty stand' }); }
+    // customise bench in the Underground Garage
+    this.B(996, 735).style('#2a2f36', K.PLAIN).box(996, 0.5 + FY, 735, 3.2, 0.1, 1.0).box(996, 0.25 + FY, 735, 3.0, 0.5, 0.9); this.box(994.4, 734.4, 997.6, 735.6, 1.2, 'a workbench');
+    this.spots.push({ x:996, z:733.2, r:3, y:FY, kind:'custom', label:'Workbench: customise your bike' });
+    this.sign(962, 3.0, 727.6, 12, 2.2, 0, this.uv.board[6], 150);
     // chargers along the east wall
     const cm = this.B(996, 775);
     for (const z of [748, 762, 788, 802]) { cm.style('#2a2f36').box(997.4, FY + 0.95, z, 0.9, 1.6, 0.7); cm.style('#8ff0b0', 0, { glow:60, night:200 }).box(997.0, FY + 1.35, z, 0.1, 0.4, 0.5); this.box(996.95, z - 0.35, 997.85, z + 0.35, FY + 1.8, 'a charger'); this.pool(995.2, z, 2.4, [0.1, 1.0, 0.45], 0.55, FY + 0.06); }
@@ -1982,7 +1965,7 @@ class World {
     yield [0.1, 'Laying roads'];
     this.groundAndRoads();
     yield [0.3, 'Shaping hills, the river and the coast'];
-    this.coast(); this.hills(); this.edges(); this.landmarks(); this.places(); this.mountain(); this.river(); this.plaza(); this.garage();
+    this.coast(); this.hills(); this.edges(); this.landmarks(); this.places(); this.mountain(); this.river(); this.plaza(); this.garage(); this.shopRow();
     yield [0.5, 'Planning blocks and traffic lights'];
     const NZ = ZS.length - 1;
     for (let i = 0; i < XS.length - 1; i++) for (let j = 0; j < NZ; j++) {
@@ -2345,7 +2328,7 @@ function lightState(sig, time, axis) {
 const nodeOK = (i, j) => i >= 0 && j >= 0 && i < XS.length && j < ZS.length;
 
 class Traffic {
-  constructor(world) { this.w = world; this.cars = []; this.peds = []; this.rand = rng(77); this.count = 44; this.pedCount = 56; this.time = 0; this.events = [];
+  constructor(world) { this.w = world; this.cars = []; this.peds = []; this.rand = rng(77); this.count = 44; this.pedCount = 56; this.time = 0; this.events = []; this.extra = []; this.frozen = false; this.fiCount = 0; this.spawnT = 0;
     this.fenv = { ground:(x, z) => this.w.ground(x, z, 0), collide:(x, z, r, y) => this.w.collide(x, z, r, y) }; }
   sig(i, j) { return this.w.signals[i * ZS.length + j]; }
   newSegment(c, i, j, d) {
@@ -2375,9 +2358,9 @@ class Traffic {
   }
   makeCar(rider) {
     const types = ['sedan','sedan','sedan','suv','suv','suv','sport','sport','lowrider','lowrider','pickup','hatch','hatch','taxi','bus'];
-    const type = rider ? 'rider' : types[this.rand()*types.length|0];
+    let type = rider ? 'rider' : types[this.rand()*types.length|0]; if (!rider && this.rand() < 0.05) type = this.rand() < 0.65 ? 'police' : 'ambulance';
     const L = rider ? 1.8 : CAR_DIMS[type][0], W = rider ? 0.7 : CAR_DIMS[type][1];
-    const color = type === 'lowrider' ? ['#7b1030','#1a3f8f','#0f6e5b','#5b1a86','#c47d0e'][this.rand()*5|0] : CAR_PAINTS[this.rand()*CAR_PAINTS.length|0];
+    const color = type === 'police' || type === 'ambulance' ? '#f2f3f5' : type === 'lowrider' ? ['#7b1030','#1a3f8f','#0f6e5b','#5b1a86','#c47d0e'][this.rand()*5|0] : CAR_PAINTS[this.rand()*CAR_PAINTS.length|0];
     return { type, rider, L, W, color, x:0, z:0, psi:0, v:0, off:5.2, lane:1, stuck:0, ghost:0, honkT:0, wait:0, bz:null, brake:false, signal:0, th:0, thT:0, hyd:0, wheel:0, lean:0, seed:this.rand() };
   }
   place(c, focus, minD, maxD) {
@@ -2404,7 +2387,27 @@ class Traffic {
   }
   update(dt, focus, player) {
     this.time += dt;
-    for (const c of this.cars) this.updateCar(c, dt, focus, player);
+    // now and then a car loses it and slides across at a rider: sometimes a near miss, sometimes a hit
+    const riders = [player, ...this.extra].filter(r => r && !r.crashed && (r.v || 0) > 6);
+    this.slideT = (this.slideT === undefined ? 20 + this.rand() * 15 : this.slideT) - dt;
+    if (!this.frozen && this.slideT <= 0 && riders.length && !this.cars.some(o => o.slide)) {
+      this.slideT = 25 + this.rand() * 30 / Math.max(1, this.extra.length * 0.5 + 1);
+      const pl = riders[this.rand() * riders.length | 0], pf = [Math.sin(pl.psi), Math.cos(pl.psi)]; let best = null, bd = 1e9;
+      for (const c of this.cars) {
+        if (c.rider || c.rage > 0 || c.fall || c.bz || c.v < 4) continue;
+        const dx = c.x - pl.x, dz = c.z - pl.z, fw = dx * pf[0] + dz * pf[1], lt = Math.abs(dx * pf[1] - dz * pf[0]);
+        if (fw > 22 && fw < 48 && lt < 9 && fw < bd) { best = c; bd = fw; }
+      }
+      if (best) best.slide = { t:0, dur:2.2, hit:this.rand() < 0.4, dir:this.rand() < 0.5 ? -1 : 1, yaw:0, tgt:pl };
+    } else if (this.slideT <= 0) this.slideT = 3;
+    if (!this.frozen) {
+      const foci = [focus, ...this.extra];
+      for (const c of this.cars) { if (c.fi === undefined) c.fi = this.fiCount++; this.updateCar(c, dt, foci[c.fi % foci.length], player); }
+      // more cars while other riders are around, so everybody has traffic near them
+      if (this.extra.length && this.cars.length < this.count + 20 * Math.min(5, this.extra.length) && (this.spawnT -= dt) <= 0) {
+        this.spawnT = 0.25; const c = this.makeCar(false); c.fi = this.fiCount++; if (this.place(c, foci[c.fi % foci.length], 40, 300)) this.cars.push(c);
+      }
+    }
     for (const p of this.peds) this.updatePed(p, dt, focus, player);
   }
   /* a rider that got knocked off: the rider tumbles, the bike slides to a stop, then they are replaced */
@@ -2417,7 +2420,7 @@ class Traffic {
   /* provoke a driver into chasing the player (at most two at once) */
   enrage(c) {
     if (c.rider || c.rage > 0 || c.fall) return;
-    if (this.cars.some(o => o.rage > 0)) return;
+    if (this.cars.filter(o => o.rage > 0).length >= 2) return;
     c.rage = 30; c.honkT = 0; this.events.push({ type:'rager', x:c.x, z:c.z });
   }
   rageDrive(c, dt, focus, player) {
@@ -2437,6 +2440,7 @@ class Traffic {
     if (c.honkT <= 0 && d < 45) { this.events.push({ type:'horn', x:c.x, z:c.z, big:false }); c.honkT = 1.1 + this.rand() * 1.4; }
   }
   updateCar(c, dt, focus, player) {
+    const fx0 = k => Math.sin(k.psi - (k.slide ? k.slide.yaw : 0)), fz0 = k => Math.cos(k.psi - (k.slide ? k.slide.yaw : 0));
     if (Math.hypot(c.x - focus.x, c.z - focus.z) > 430 && this.place(c, focus, 170, 360)) return;
     if (c.fall) {
       c.fall.t += dt; stepRider(c.fallS, this.fenv, dt, []); c.v = Math.max(0, c.v - 7 * dt);
@@ -2463,11 +2467,17 @@ class Traffic {
     else for (const o of this.cars) if (o !== c && Math.abs(o.x - c.x) < 36 && Math.abs(o.z - c.z) < 36) see(o, o.x, o.z, o.v, o.L/2, o.W/2*0.75, Math.sin(o.psi), Math.cos(o.psi));
     if (player && !player.crashed) see(player, player.x, player.z, player.v, 0.9, 0.5, Math.sin(player.psi), Math.cos(player.psi));
     if (player && player.crashed) see(player, player.x, player.z, 0, 1.4, 1.0, Math.sin(player.psi), Math.cos(player.psi));
+    for (const e of this.extra) { if (Math.abs(e.x - c.x) > 40 || Math.abs(e.z - c.z) > 40) continue; if (e.crashed) see(e, e.x, e.z, 0, 1.4, 1.0, Math.sin(e.psi), Math.cos(e.psi)); else see(e, e.x, e.z, e.v, 0.9, 0.5, Math.sin(e.psi), Math.cos(e.psi)); }
     // signals
     if (!c.bz) {
       const left = c.len - c.s, st = lightState(this.sig(c.ni, c.nj), this.time, c.d % 2);
       const stop = st === 'r' || (st === 'y' && left > c.v * 0.9);
       if (stop && left > -0.5) { const g = left + 0.6; if (g < gap) { gap = g; lead = 0; blocker = 'light'; } }
+    }
+    // yield to sirens: slow right down when police or an ambulance is close behind; now and then a car stops for a few seconds
+    if (c.type !== 'police' && c.type !== 'ambulance' && !c.rider) {
+      for (const o of this.cars) if ((o.type === 'police' || o.type === 'ambulance') && Math.abs(o.x - c.x) < 45 && Math.abs(o.z - c.z) < 45) { const bx = o.x - c.x, bz = o.z - c.z; if (bx * fx + bz * fz < 0 && Math.hypot(bx, bz) < 45 && o.v > 2) { v0 = Math.min(v0, 2.2); c.yield = 1; break; } }
+      if ((c.hold = (c.hold || 0) - dt) > 0) v0 = 0; else if (c.v > 5 && c.type !== 'bus' && this.rand() < dt * 0.004) c.hold = 5 + this.rand() * 7;
     }
     const A = c.rider ? 4.2 : c.type === 'sport' ? 3.8 : 2.4;
     const ss = 1.6 + Math.max(0, c.v * 1.0 + c.v * (c.v - lead) / (2 * Math.sqrt(A * 4)));
@@ -2493,7 +2503,18 @@ class Traffic {
     c.nudge = (c.nudge || 0) * Math.exp(-1.6 * dt);
     if (player && !player.crashed && player.v > c.v + 5) {
       const dx = player.x - c.x, dz = player.z - c.z, fwd = dx*fx + dz*fz, lat = dx*fz - dz*fx;
-      if (Math.abs(fwd) < 8 && Math.abs(lat) < 3.4 && Math.abs(lat) > 0.3 && c.honkT <= 0) { this.events.push({ type:'horn', x:c.x, z:c.z, big:c.type === 'bus' }); c.honkT = 4 + this.rand() * 4; c.nudge = -Math.sign(lat) * 0.7; if (this.rand() < 0.07) this.enrage(c); }
+      if (Math.abs(fwd) < 8 && Math.abs(lat) < 3.4 && Math.abs(lat) > 0.3 && c.honkT <= 0) { this.events.push({ type:'horn', x:c.x, z:c.z, big:c.type === 'bus' }); c.honkT = 4 + this.rand() * 4; c.nudge = -Math.sign(lat) * 0.7; }
+    }
+    // skid across the road toward the player
+    let slideYaw = 0;
+    if (c.slide) {
+      const sl = c.slide, pl2 = sl.tgt || player; if (!pl2) { c.slide = null; } else { sl.t += dt;
+      if (sl.t === dt) this.events.push({ type:'horn', x:c.x, z:c.z, big:c.type === 'bus' });
+      const dx = pl2.x - c.x, dz = pl2.z - c.z, lat = dx*fz0(c) - dz*fx0(c), ramp = Math.min(1, sl.t / 0.9);
+      const aim = sl.hit ? lat : lat - Math.sign(lat || 1) * 1.9;
+      c.nudge = clamp(aim, -3.4, 3.4) * ramp; c.v = Math.max(3, c.v - 4 * dt);
+      sl.yaw = Math.sin(Math.min(1, sl.t / sl.dur) * Math.PI) * 0.55 * sl.dir; slideYaw = sl.yaw;
+      if (sl.t > sl.dur) { c.slide = null; } }
     }
     // advance
     const step = c.v * dt, px = c.x, pz = c.z, oldPsi = c.psi;
@@ -2506,7 +2527,7 @@ class Traffic {
       c.s += step;
       c.off += clamp(LANES[c.lane] - c.off, -1.4*dt*Math.min(1, c.v/5), 1.4*dt*Math.min(1, c.v/5));
       if (c.s >= c.len) { this.startTurn(c); c.bz.s = c.s - c.len; }
-      else { const p = this.roadPoint(c, c.s, c.off + (c.nudge || 0)), drift = LANES[c.lane] - c.off; c.x = p[0]; c.z = p[1]; c.psi = Math.atan2(DIRS[c.d][0], DIRS[c.d][1]) - clamp(drift*0.05, -0.12, 0.12)*Math.min(1, c.v/6); }
+      else { const p = this.roadPoint(c, c.s, c.off + (c.nudge || 0)), drift = LANES[c.lane] - c.off; c.x = p[0]; c.z = p[1]; c.psi = Math.atan2(DIRS[c.d][0], DIRS[c.d][1]) - clamp(drift*0.05, -0.12, 0.12)*Math.min(1, c.v/6) + slideYaw; }
     }
     c.signal = c.turn !== 0 && (c.bz || c.len - c.s < 40) ? (c.turn === 1 ? -1 : 1) : (Math.abs(LANES[c.lane] - c.off) > 0.5 ? Math.sign(c.off - LANES[c.lane]) : 0);
     let dpsi = c.psi - oldPsi; dpsi = Math.atan2(Math.sin(dpsi), Math.cos(dpsi));
@@ -2536,7 +2557,7 @@ class Traffic {
   }
   makePed() {
     const r = this.rand, pick = a => a[r()*a.length|0];
-    return { u:0, dir:r() < 0.5 ? 1 : -1, speed:0.9 + r()*0.8, phase:r()*6, off:(r()-0.5)*1.6, dodge:0, jumpy:r() < 0.35, cross:null, x:0, z:0, psi:0, scale:0.92 + r()*0.14,
+    return { u:0, dir:r() < 0.5 ? 1 : -1, speed:0.9 + r()*0.8, phase:r()*6, off:(r()-0.5)*1.6, dodge:0, jumpy:r() < 0.35, loiter:r() < 0.4, idle:0, nextIdle:r()*18, cross:null, x:0, z:0, psi:0, scale:0.92 + r()*0.14,
       shirt:pick(['#d94f3d','#2d5f9e','#efe9dd','#1e1f24','#e0a02c','#3d8f6a','#a64d9a','#7d8894','#f07f9b']), pants:pick(['#22262e','#3a4a63','#8a7a5c','#111','#5b5f68','#c9bfa8']),
       skin:pick(['#f1c7a5','#d9a37a','#b57a52','#8a5a3c','#5f3d2a','#e5b48e']), hair:pick(['#17100c','#3a2416','#7a4a22','#c9a35a','#111','#9a9a9a']), style:pick(['short','short','long','bun','afro','cap']) };
   }
@@ -2569,7 +2590,7 @@ class Traffic {
     } else {
       const b = this.w.pedBlocks[p.b], W = b[2]-b[0], H = b[3]-b[1], P = 2*(W+H);
       const before = ((p.u % P) + P) % P;
-      p.u += p.speed * p.dir * dt;
+      if (p.idle > 0) { p.idle -= dt; moving = false; } else { p.u += p.speed * p.dir * dt; if (p.loiter && (p.nextIdle -= dt) <= 0) { p.idle = 6 + this.rand() * 16; p.nextIdle = 20 + this.rand() * 30; } }
       const after = ((p.u % P) + P) % P;
       const corners = [0, W, W+H, 2*W+H];
       const k = corners.findIndex(v => v === 0 ? Math.abs(after - before) > P/2 : (before - v) * (after - v) < 0);
@@ -2660,7 +2681,7 @@ class Sound {
     const voice = o.motor;  // whine | deep | turbine
     const free = s.th > 0.05 ? 1 : 1;
     const f = (voice === 'deep' ? 45 : voice === 'turbine' ? 120 : 75) + v * (voice === 'deep' ? 11 : voice === 'turbine' ? 34 : 22) * free;
-    for (const m of this.motor) { this.set(m.o.frequency, f * m.mult, 0.04); const k = voice === 'deep' ? [1.5,0.35,0.15,1.6] : voice === 'turbine' ? [0.4,1.2,1.5,0.3] : [1,1,1,1]; this.set(m.g.gain, m.base * k[this.motor.indexOf(m)]); }
+    for (const m of this.motor) { this.set(m.o.frequency, f * m.mult, 0.04); const k = voice === 'deep' ? [1.5,0.35,0.15,1.6] : voice === 'turbine' ? [0.4,1.2,1.5,0.3] : voice === 'buzz' ? [1.3,0.6,0.9,0.1] : voice === 'growl' ? [1.4,0.25,0.2,1.9] : [1,1,1,1]; this.set(m.g.gain, m.base * k[this.motor.indexOf(m)]); }
     const load = s.crashed ? 0 : s.thr;
     this.set(this.mg.gain, quiet * (load * 0.16 + Math.min(v, 20) * 0.0032) * (s.crashed ? 0 : 1), 0.05);
     this.set(this.mf.frequency, 900 + load * 3200 + v * 60);
@@ -2713,21 +2734,28 @@ class DrawList {
   add(mesh, model, tint, emit = 0, shadow = true, tint2) { this.items.push({ mesh, model, tint, emit, shadow, tint2 }); }
 }
 
+/* crank angle follows the rear wheel; sd = +1 is the rider's left */
+function pedalPos(geo, s, sd) { const a = -(s.wheel || 0) * 0.55 + (sd > 0 ? 0 : Math.PI); return [sd*0.15, geo.bb[1] - 0.17*Math.cos(a), geo.bb[2] + 0.17*Math.sin(a)]; }
 /* Rider pose in bike space (origin at rear tyre contact, +z forward, +x rider's left). */
 function riderPose(geo, s, t) {
   const sty = geo.style, st = s.standAmt || 0, sh = s.shift || 0, th = Math.max(0, s.th), cr = s.crouch || 0;
   const sit = [0, geo.seatY + 0.11 - 0.02*Math.abs(sh), geo.wb*0.27 - Math.max(0, sh)*0.13 + Math.max(0, -sh)*0.14];
   const up = [0, geo.peg[1] + 0.82 - cr*0.2, geo.peg[2] - 0.03 - sh*0.17];
   const hip = V.lerp(sit, up, st);
+  // cornering: the body hangs off the inside, the more so the faster and the harder the lean
+  const ln = s.lean || 0, spd = Math.abs(s.v || 0), lk = clamp(ln / 0.45, -1, 1), fastK = clamp((spd - 3) / 10, 0, 1);
+  hip[0] += -lk * (0.05 + 0.16 * fastK) * (1 - 0.5 * st);
+  hip[1] -= Math.abs(lk) * 0.03 * fastK;
   let a = 0.36 + st*0.16 + (sty === 'sport' ? 0.5*(1-st) : 0) - (sty === 'street' || sty === 'moped' ? 0.18*(1-st) : 0) + th*0.38 - sh*0.28 + cr*0.22;
   const gripPt = side => {
     const g = [side*geo.grip[0], geo.grip[1], geo.grip[2]], h = geo.head, an = s.steerVis || 0, dx = g[0] - h[0], dz = g[2] - h[2];
     return [h[0] + dx*Math.cos(an) + dz*Math.sin(an), g[1] + (s.susF || 0), h[2] - dx*Math.sin(an) + dz*Math.cos(an)];
   };
-  const shoulderAt = ang => V.add(hip, [0, Math.cos(ang)*0.46, Math.sin(ang)*0.46]);
+  const bx = -lk * (0.2 + 0.16 * fastK);
+  const shoulderAt = ang => V.add(hip, [bx*0.46, Math.cos(ang)*0.46, Math.sin(ang)*0.46]);
   const mg = V.lerp(gripPt(1), gripPt(-1), 0.5);
   for (let i = 0; i < 24 && a < 1.45; i++) { const q = shoulderAt(a); if (Math.hypot(0.1, q[1]-mg[1], q[2]-mg[2]) <= 0.555) break; a += 0.05; }
-  const dir = [0, Math.cos(a), Math.sin(a)], chest = shoulderAt(a), neck = V.add(hip, V.mul(dir, 0.53));
+  const dir = [bx, Math.cos(a), Math.sin(a)], chest = shoulderAt(a), neck = V.add(hip, V.mul(dir, 0.53));
   const P = { hip, neck, chest, dir, arms:[], legs:[] };
   for (const side of [1, -1]) {
     const sh0 = V.add(chest, [side*0.185, 0, 0]);
@@ -2737,13 +2765,16 @@ function riderPose(geo, s, t) {
     P.arms.push({ s:sh0, e:arm.mid, h:arm.end });
     const h0 = V.add(hip, [side*0.095, -0.02, 0]);
     let foot = [side*(geo.peg[0] + 0.025), geo.peg[1] + 0.085, geo.peg[2] - 0.02];
+    if (geo.pedals) { const pp = pedalPos(geo, s, side); foot = [pp[0] + side*0.05, pp[1] + 0.085, pp[2]]; }
     if (side > 0 && s.leg > 0.01) foot = V.lerp(foot, [0.52, geo.peg[1] + 0.34, geo.peg[2] + 0.5], s.leg);
-    const leg = ik(h0, foot, 0.43, 0.43, [side*0.22, 0.3, 1]);
+    const ins = Math.max(0, side * (ln > 0 ? -1 : 1)) * clamp((Math.abs(ln) - 0.12) / 0.25, 0, 1) * (1 - st * 0.6);
+    const leg = ik(h0, foot, 0.43, 0.43, [side*(0.22 + 0.9*ins), 0.3, 1 + 0.5*ins]);
     P.legs.push({ h:h0, k:leg.mid, f:leg.end });
   }
   P.head = V.add(neck, [0, 0.135, 0.025]);
   // look where you are going: into the turn while riding, and a slow glance around when stopped
   const moving = Math.abs(s.v || 0) > 1.2;
+  P.headRoll = -lk * 0.5;
   P.headYaw = moving ? clamp((s.steerVis || 0) * 1.5 + (s.lean || 0) * 0.25, -0.55, 0.55) : Math.sin(t * 0.55) * 0.55 * Math.min(1, Math.abs(Math.sin(t * 0.17)) * 3);
   return P;
 }
@@ -2779,7 +2810,7 @@ function drawRider(dl, parts, M, P, look, headPitch = 0, shadow = true, fp = fal
     const m = M4.translate(M4.copy(M), l.f[0], l.f[1] - 0.04, l.f[2]); dl.add(parts.shoe, m, shoes, 0, shadow);
   }
   if (fp) return;
-  const hm = M4.translate(M4.copy(M), P.head[0], P.head[1], P.head[2]); M4.rotX(hm, headPitch); if (P.headYaw) M4.rotY(hm, P.headYaw);
+  const hm = M4.translate(M4.copy(M), P.head[0], P.head[1], P.head[2]); M4.rotX(hm, headPitch); if (P.headRoll) M4.rotZ(hm, P.headRoll); if (P.headYaw) M4.rotY(hm, P.headYaw);
   dl.add(parts.face, hm, skin, 0, shadow);
   const helm = look.helmet;
   if (helm === 'none' || helm === 'open') { const h = look.hairStyle; if (h !== 'bald' && !(helm === 'open' && (h === 'afro' || h === 'bun'))) dl.add(parts[h] || parts.short, hm, rgb(look.hair), 0, shadow); }
@@ -2787,7 +2818,17 @@ function drawRider(dl, parts, M, P, look, headPitch = 0, shadow = true, fp = fal
   if (look.backpack) { const p = V.add(V.lerp(P.hip, P.neck, 0.6), [0, -P.dir[2]*0.2, -P.dir[1]*0.2]); const m = M4.translate(M4.copy(M), p[0], p[1] + P.dir[2]*0.06, p[2]); M4.rotX(m, Math.atan2(P.dir[2], P.dir[1])); dl.add(parts.pack, m, rgb(look.packColor), 0, shadow); }
 }
 
+/* ragdoll points -> a world-space rider pose, drawn with an identity matrix */
+function ragPose(rg) {
+  const q = i => [rg[i*3], rg[i*3+1], rg[i*3+2]], hip = q(2), neck = q(1), L = q(3), R = q(4), dir = V.norm(V.sub(neck, hip));
+  const f = V.cross(V.sub(L, R), dir), P = { hip, neck, chest:V.lerp(hip, neck, 0.88), head:V.add(q(0), [0, 0, 0]), dir:[0, 1, 0], arms:[], legs:[] };
+  P.headYaw = Math.atan2(f[0], f[2]);
+  P.arms.push({ s:L, e:q(5), h:q(7) }, { s:R, e:q(6), h:q(8) });
+  P.legs.push({ h:q(9), k:q(11), f:q(13) }, { h:q(10), k:q(12), f:q(14) });
+  return P;
+}
 function drawCrashed(dl, parts, b, look) {
+  if (b.rider && b.rider.rg) { drawRider(dl, parts, M4.id(), ragPose(b.rider.rg), look, 0); return; }
   if (b.rider) {
     const r = b.rider, t0 = b.crashT || 0, rm0 = M4.id(); M4.translate(rm0, r.x, r.y - 0.17, r.z);
     M4.rotY(rm0, r.yaw); M4.rotX(rm0, Math.PI/2 * Math.min(1, t0 * 3) * 0 + Math.PI/2 + r.tum);
@@ -2802,8 +2843,18 @@ function drawCrashed(dl, parts, b, look) {
 function bikeMatrix(s, wb) {
   const m = M4.id(); M4.translate(m, s.x, s.y, s.z); M4.rotY(m, s.psi + (s.spin || 0));
   const th = s.th;
+  if (s.crashed && s.crashMode === 'back') {   // flips over backwards onto its tail, then topples onto its side
+    const k = Math.min(1, s.crashT * 1.9), e = k * k * (3 - 2 * k), roll = Math.max(0, Math.min(1, (s.crashT - 0.55) * 1.8));
+    M4.translate(m, 0, 0, -wb/2); M4.rotZ(m, 1.2 * roll * (Math.cos((s.crashTh || 0) * 9 + wb) > 0 ? 1 : -1)); M4.rotX(m, -((s.crashTh || 0) + (1.28 - (s.crashTh || 0)) * e)); M4.translate(m, 0, 0, 0);
+    return m;
+  }
+  if (s.crashed && s.crashMode === 'front') {   // nose digs in and the rear comes over
+    const k = Math.min(1, s.crashT * 2.2), e = k * k * (3 - 2 * k), roll = Math.max(0, Math.min(1, (s.crashT - 0.5) * 1.8));
+    M4.translate(m, 0, 0, wb/2); M4.rotZ(m, 1.1 * roll); M4.rotX(m, 0.95 * e); M4.translate(m, 0, 0, -wb);
+    return m;
+  }
   if (s.crashed) { const k = Math.min(1, s.crashT * 2.6); M4.translate(m, 0, 0.1*k, -wb/2); M4.rotZ(m, 1.38*k); M4.translate(m, 0, -0.04*k, 0); }
-  else { M4.translate(m, 0, 0, -wb/2); M4.rotZ(m, (s.lean || 0) + (s.sway || 0)*0.55); }
+  else { M4.translate(m, 0, 0, -wb/2); M4.rotZ(m, (s.lean || 0) * 0.55 + (s.sway || 0)*0.4);  /* looks only: the bike tilts less, the rider carries more of the turn */ }
   if (th >= 0) M4.rotX(m, -th); else { M4.translate(m, 0, 0, wb); M4.rotX(m, -th); M4.translate(m, 0, 0, -wb); }
   return m;
 }
@@ -2816,6 +2867,9 @@ function drawBike(dl, bike, M, s, shadow = true) {
   const fw = steer(M4.copy(M)); M4.translate(fw, 0, R, wb); M4.rotX(fw, s.wheelF ?? s.wheel); dl.add(ms.front, fw, null, 0, shadow);
   const rw = M4.translate(M4.copy(M), 0, R, 0); M4.rotX(rw, s.wheel); dl.add(ms.rear, rw, null, 0, shadow);
   const sw = M4.translate(M4.copy(M), 0, R, 0); M4.rotX(sw, -(s.susR || 0) / G2.pivot[2]); M4.translate(sw, 0, -R, 0); dl.add(ms.swing, sw, null, 0, shadow);
+  if (ms.chainA) { const fwd = M4.point(M4.rotX(M4.id(), 0.1), [0, 1, 0])[2] > 0 ? 1 : -1, ph = ((fwd * (s.wheel || 0) * R * 0.4) % 0.05 + 0.05) % 0.05;
+    [[ms.chainA, G2.chainRuns[0]], [ms.chainB, G2.chainRuns[1]]].forEach(([mesh, run]) => { const d = V.norm(V.sub(run[1], run[0])), cm = M4.translate(M4.copy(frameM), d[0]*ph, d[1]*ph, d[2]*ph); dl.add(mesh, cm, null, 0, false); }); }
+  if (ms.arm) for (const sd of [1, -1]) { const pp = pedalPos(G2, s, sd), bbx = [sd*0.09, G2.bb[1], G2.bb[2]]; dl.add(ms.arm, M4.mul(frameM, segM(bbx, pp, 1, 1)), null, 0, false); const pm = M4.translate(M4.copy(frameM), pp[0] + sd*0.05, pp[1], pp[2]); dl.add(ms.pedal, pm, null, 0, false); }
   const top = M4.point(frameM, G2.shockTop), bot = M4.point(sw, G2.shockBot);
   dl.add(ms.shock, segM(bot, top, 1, 1), null, 0, shadow);
   return frameM;
@@ -2995,7 +3049,7 @@ class Scene {
 }
 function defaultBikeLook(b, i = 0) {
   return { frame:b.frame, accent:b.accent, wheels:b.id === 'strip' ? '#c9a227' : b.id === 'board' ? '#c9ced6' : '#1a1c20', graphic:['stripes','bolt','none','checker'][i % 4],
-    tires:b.id === 'board' ? 'fat' : b.style === 'sport' ? 'slick' : b.style === 'street' ? 'stock' : 'knobby', seat:'stock', seatColor:b.id === 'board' ? '#6b4326' : '#15161a', bars:'stock', susp:1,
+    tires:b.tires || (b.id === 'board' ? 'fat' : b.style === 'sport' ? 'slick' : b.style === 'street' ? 'stock' : 'knobby'), seat:'stock', seatColor:b.id === 'board' ? '#6b4326' : '#15161a', bars:'stock', susp:1,
     led:b.id === 'strip' ? '#38e8ff' : null, headlight:'#fff3d0' };
 }
 
@@ -3003,7 +3057,7 @@ function defaultBikeLook(b, i = 0) {
    Built on the page's live "room" feature. Everything that arrives from other people is
    untrusted: it is validated here, drawn as plain text, and never used as code or markup. */
 const HEX = /^#[0-9a-fA-F]{6}$/;
-const BIKE_ENUM = { graphic:['none','stripes','bolt','checker','flames','stars','dots','number'], fender:['auto','body','black','white'], plateStyle:['white','yellow','black','orange'], tires:['stock','knobby','slick','fat'], bars:['low','stock','tall'], seat:['low','stock','slim','bench'], motor:['whine','deep','turbine'] };
+const BIKE_ENUM = { graphic:['none','stripes','bolt','checker','flames','stars','dots','number'], fender:['auto','body','black','white'], plateStyle:['white','yellow','black','orange'], tires:['stock','knobby','slick','fat'], bars:['low','stock','tall'], seat:['low','stock','slim','bench'], motor:['whine','buzz','growl','deep','turbine'] };
 const BIKE_COLORS = ['frame','accent','wheels','seatColor','headlight','grips'];
 const LOOK_ENUM = { topStyle:['hoodie','tee','jersey'], legs:['pants','shorts'], helmet:['mx','full','open','none'], hairStyle:['short','long','bun','afro','cap','bald'] };
 const LOOK_COLORS = ['top','accent','pants','shoes','helmetColor','gloveColor','packColor','skin','hair'];
@@ -3014,7 +3068,7 @@ const ordinal = n => { const s = ['th','st','nd','rd'], v = n % 100; return n + 
 
 function makeBikeConfig(id, garage) {
   const base = BIKES.find(b => b.id === id), i = BIKES.indexOf(base);
-  return Object.assign(defaultBikeLook(base, i), { perf:0, battery:0, brakes:0, motor:base.style === 'sport' ? 'turbine' : base.style === 'moped' ? 'deep' : 'whine' }, garage || {});
+  return Object.assign(defaultBikeLook(base, i), { perf:0, battery:0, brakes:0, motor:base.voice || (base.style === 'sport' ? 'turbine' : base.style === 'moped' ? 'deep' : 'whine') }, garage || {});
 }
 function cleanGarage(g) {
   const o = {}; if (!g || typeof g !== 'object') return o;
@@ -3037,7 +3091,7 @@ class Net {
   constructor(game) {
     this.g = game; this.status = 'off'; this.err = ''; this.room = null; this.code = ''; this.remotes = new Map(); this.chat = [];
     this.unsubs = []; this.sendT = 0; this.sig = ''; this.connected = false; this.lastChatAt = 0; this.lastHonk = 0; this.raceSeen = new Map(); this.tagEls = new Map();
-    this.sync = 0;
+    this.sync = 0; this.hostId = ''; this.meId = ''; this.isHost = true; this.pkt = null; this.gcars = new Map(); this.carT = 0;
   }
   get live() { return this.status === 'on' && !!this.room; }
   get name() { return cleanText(this.g.save.mp.name, 16) || 'Rider'; }
@@ -3060,6 +3114,7 @@ class Net {
         nr.on('chat', m => this.onChat(m), fail),
         nr.on('race', m => this.onRace(m), fail),
         nr.on('honk', m => this.onHonk(m), fail),
+        nr.on('cars', m => this.onCars(m), fail),
       ];
       this.sys(`Joined room "${code}". Share this page and give friends the room name.`);
       this.g.ui.onlineChanged();
@@ -3076,7 +3131,7 @@ class Net {
     this.dropRemotes(); this.status = 'off'; this.err = ''; this.sig = '';
     if (!quiet) this.g.ui.onlineChanged();
   }
-  dropRemotes() { for (const r of this.remotes.values()) if (r.bike) this.g.scene.freeBike(r.bike); this.remotes.clear(); for (const e of this.tagEls.values()) e.remove(); this.tagEls.clear(); }
+  dropRemotes() { this.pkt = null; this.isHost = true; { const t = this.g.traffic; if (t) { t.extra = []; t.frozen = false; if (this.gcars.size) { this.gcars.clear(); t.populate(this.g.s); } } } for (const r of this.remotes.values()) if (r.bike) this.g.scene.freeBike(r.bike); this.remotes.clear(); for (const e of this.tagEls.values()) e.remove(); this.tagEls.clear(); }
   sys(text) { this.pushChat({ name:'', text, sys:true }); }
   pushChat(line) { line.t = performance.now(); this.chat.push(line); if (this.chat.length > 60) this.chat.shift(); this.g.ui.chatAdded(line); }
 
@@ -3101,6 +3156,50 @@ class Net {
       nr.presence(patch).catch(() => { /* dropped frame: the next one carries current state */ });
     }
     this.readPeers(dt);
+    this.shareTraffic(dt);
+  }
+  /* ---------- shared world: the lowest peer id runs the traffic and everyone else draws and collides with it ---------- */
+  electHost() {
+    const ids = []; for (const p of this.room.peers()) { if (p.isMe) this.meId = p.peer; if (p.isMe || p.kind === 'viewer') ids.push(String(p.peer)); }
+    ids.sort(); this.hostId = ids[0] || ''; this.isHost = !this.hostId || this.hostId === String(this.meId);
+  }
+  shareTraffic(dt) {
+    const g = this.g, tr = g.traffic, now = performance.now() / 1000;
+    this.electHost();
+    tr.extra = []; for (const r of this.remotes.values()) if (r.cur && !r.inMenu) tr.extra.push(r.cur);
+    tr.frozen = !this.isHost && !!this.pkt && now - this.pkt.t < 2;
+    if (this.wasFrozen && !tr.frozen) { this.gcars.clear(); tr.populate(g.s); }
+    this.wasFrozen = tr.frozen;
+    if (this.isHost) {
+      this.carT += dt; if (this.carT < 0.1 || !this.connected) return; this.carT = 0;
+      const foci = [g.s, ...tr.extra], out = [];
+      tr.cars.forEach((c, i) => { if (foci.some(f => Math.abs(f.x - c.x) < 330 && Math.abs(f.z - c.z) < 330)) out.push([i, r2(c.x), r2(c.z), r3(c.psi), c.type, c.color, r2(c.v), c.brake ? 1 : 0, c.signal | 0, r2(c.hyd || 0), r2(c.th || 0), r2(c.lean || 0), c.fall ? 1 : 0]); });
+      this.room.emit('cars', { c:out, tt:r2(tr.time) }).catch(() => { /* next one carries current state */ });
+      return;
+    }
+    if (!tr.frozen) return;
+    const k = 1 - Math.exp(-dt * 14), seen = new Set();
+    tr.time = this.pkt.tt + Math.min(0.5, now - this.pkt.t);
+    for (const e of this.pkt.c) {
+      seen.add(e[0]); let c = this.gcars.get(e[0]);
+      if (!c) { c = tr.makeCar(e[4] === 'rider'); c.x = e[1]; c.z = e[2]; c.psi = e[3]; c.wheel = 0; c.shown = true; this.gcars.set(e[0], c); }
+      if (c.type !== e[4]) { c.type = e[4]; c.rider = e[4] === 'rider'; c.L = c.rider ? 1.8 : CAR_DIMS[c.type][0]; c.W = c.rider ? 0.7 : CAR_DIMS[c.type][1]; }
+      c.color = e[5]; c.v = e[6]; c.brake = !!e[7]; c.signal = e[8]; c.hyd = e[9]; c.th = e[10]; c.lean = e[11]; c.fall = null; c.rage = 0; c.slide = null;
+      const go = c.v * Math.min(0.3, now - this.pkt.t), tx = e[1] + Math.sin(e[3]) * go, tz = e[2] + Math.cos(e[3]) * go;
+      if (Math.hypot(tx - c.x, tz - c.z) > 25) { c.x = tx; c.z = tz; c.psi = e[3]; } else { c.x += (tx - c.x) * k; c.z += (tz - c.z) * k; let dp = e[3] - c.psi; dp = Math.atan2(Math.sin(dp), Math.cos(dp)); c.psi += dp * k; }
+      c.wheel += c.v / 0.36 * dt;
+    }
+    for (const id of this.gcars.keys()) if (!seen.has(id)) this.gcars.delete(id);
+    tr.cars = [...this.gcars.values()];
+  }
+  onCars(m) {
+    if (m.isMe || m.kind !== 'viewer' || String(m.peer) !== this.hostId) return;
+    const d = m.data || {}, list = Array.isArray(d.c) ? d.c.slice(0, 200) : [], out = [], T = ['sedan','suv','sport','lowrider','pickup','hatch','taxi','bus','police','ambulance','rider'];
+    for (const e of list) {
+      if (!Array.isArray(e) || !T.includes(e[4]) || typeof e[5] !== 'string' || !HEX.test(e[5])) continue;
+      out.push([clamp(fin(e[0], 0, 0, 1000) | 0, 0, 1000), fin(e[1], 0, -9000, 9000), fin(e[2], 0, -9000, 9000), fin(e[3], 0, -100, 100), e[4], e[5], fin(e[6], 0, -5, 40), e[7] ? 1 : 0, clamp(fin(e[8], 0, -1, 1) | 0, -1, 1), fin(e[9], 0, 0, 2), fin(e[10], 0, -1, 2), fin(e[11], 0, -1, 1)]);
+    }
+    this.pkt = { t:performance.now() / 1000, c:out, tt:fin(d.tt, 0, 0, 1e9) };
   }
   say(text) {
     text = cleanText(text, 140); if (!text) return;
@@ -3151,6 +3250,7 @@ class Net {
     for (const p of peers) {
       if (p.isMe || p.kind !== 'viewer') continue; seen.add(p.peer);
       let r = this.remotes.get(p.peer);
+      if (!r && this.remotes.size >= 9) continue;
       if (!r) { r = { peer:p.peer, cur:null, pres:null, bike:null, key:'', name:'Rider', recv:now, tgt:null, bikeId:'volt' }; this.remotes.set(p.peer, r); }
       if (r.pres !== p.presence) {
         r.pres = p.presence; const d = this.parse(p); r.tgt = d.t; r.recv = now; Object.assign(r, { crew:d.crew, mk:d.mk, name:d.name, inMenu:d.inMenu, tw:d.tw, ts:d.ts, bw:d.bw, bs:d.bs, br:d.br, rc:d.rc, guest:p.guest });
@@ -3514,7 +3614,7 @@ const DEFAULT_SAVE = () => ({
   photos:[],
   crew:{ name:'', sh:0, c1:'#ff6a1a', c2:'#14100a' },
   friends:[],
-  settings:{ gore:true, assist:'standard', hour:17.8, cycle:true, weather:'clear', quality:null, volume:0.7, units:'mph', touch:null },
+  settings:{ gore:true, damage:true, assist:'standard', hour:17.8, cycle:true, weather:'clear', quality:null, volume:0.7, units:'mph', touch:null },
   records:{ time:0, dist:0, score:0, air:0, contest:0, freestyle:0, race:0, courses:{}, runs:[] },
 });
 function loadSave() {
@@ -3553,11 +3653,14 @@ class Game {
     this.keys = new Set(); this.touch = { steer:0, lean:0, throttle:0, brake:0, hop:false, one:false, leg:false }; this.standToggle = false; this.headlight = true;
     this.cam = { mode:'chase', yaw:sp.psi, drag:0, pitch:0, eye:null, cine:null, free:null, lastDrag:0 };
     this.mode = 'menu'; this.run = { type:'free' }; this.t = 0; this.acc = 0; this.trick = null; this.racers = []; this.sparks = [];
-    this.blood = []; this.drops = []; this.shake = 0; this.climb = null; this.stain = 0; this.stainD = 0; this.clips = this.loadClips(); this.wantPhoto = 0; this.replayBuf = []; this.replay = null; this.bestClip = null; this.recT = 0; this.fps = 60; this.slowT = 0;
+    this.dmg = 0; this.blood = []; this.drops = []; this.shake = 0; this.climb = null; this.stain = 0; this.stainD = 0; this.clips = this.loadClips(); this.wantPhoto = 0; this.replayBuf = []; this.replay = null; this.bestClip = null; this.recT = 0; this.fps = 60; this.slowT = 0;
     yield [0.9, 'Parking your bike'];
     this.applyQuality(); this.buildPlayerBike();
     this.traffic.populate(this.s);
     this.env2 = { window:(h) => this.world.windowAt(h), ground:(x, z) => this.world.ground(x, z, this.s.psi), collide:(x, z, r, y = 0) => { const w = this.world.collide(x, z, r, y); if (w) return w; const c = this.traffic.hit(x, z, r); if (!c || y >= c.h - 0.2) return null; const k = c.car; if (k.rider && !this.s.crashed) { const s = this.s, rel = Math.abs(s.v - k.v * Math.cos(k.psi - s.psi)); if (rel > 2.5) { this.traffic.knock(k, s); this.pendingKnock = rel; if (rel < 9) { s.v *= 0.88; return null; } } } return c; }, wet:0, rand:Math.random };
+    const SENS = { low:0.7, normal:1, high:1.3 };
+    Object.defineProperty(this.env2, 'sens', { get: () => { const S = this.save.settings; return { steer:SENS[S.sSteer] || 1, thr:SENS[S.sThr] || 1, brk:SENS[S.sBrk] || 1, wh:SENS[S.sWh] || 1 }; } });
+    Object.defineProperty(this.env2, 'wh', { get: () => ({ low:{ rise:0.9, cap:0.8 }, normal:{ rise:1, cap:null }, high:{ rise:1.12, cap:null } })[this.save.settings.whHeight || 'normal'] });
     Object.defineProperty(this.env2, 'hand', { get: () => HANDLING[this.save.settings.handling] || HANDLING.standard });
     this.bindInput();
     yield [1, 'Ready'];
@@ -3574,15 +3677,30 @@ class Game {
       this.persist(); this.buildPlayerBike(); this.sound.blip(true); this.ui.toast('Code accepted');
       return 'Code accepted. Every bike is unlocked with Stage 3 motor, battery and brakes. The Gold Admin and the flying Sky Hover are in the Garage tab.';
     }
+    if (c === 'free 10k') {
+      const p = this.save.prog; p.codes = p.codes || [];
+      if (p.codes.includes('free 10k')) return 'You already used that code.';
+      p.codes.push('free 10k'); this.prog.p.cash += 10000; this.prog.feed('Entered a code: +$10,000');
+      this.persist(); this.sound.blip(true); this.ui.toast('+$10,000');
+      return 'Code accepted. $10,000 added to your cash.';
+    }
     return 'That code is not valid.';
   }
   persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(this.save)); } catch (e) { /* private window: settings last for this visit */ } }
   bikeBase() { return BIKES.find(b => b.id === this.save.bike) || BIKES[0]; }
   bikeConfig(id = this.save.bike) { return makeBikeConfig(id, this.save.garage[id]); }
   setBikeOption(key, val) { const id = this.save.bike; this.save.garage[id] = Object.assign({}, this.save.garage[id], { [key]:val }); this.persist(); this.buildPlayerBike(); }
-  selectBike(id) { this.save.bike = id; this.persist(); this.buildPlayerBike(); this.s.batt = 1; const b = BIKES.find(x => x.id === id); if (b && b.fly && this.ui && this.ui.toast) this.ui.toast('Sky Hover: Up arrow climbs, Down arrow descends'); }
+  selectBike(id) { this.save.bike = id; this.dmg = 0; this.persist(); this.buildPlayerBike(); this.s.batt = 1; const b = BIKES.find(x => x.id === id); if (b && b.fly && this.ui && this.ui.toast) this.ui.toast('Sky Hover: Up arrow climbs, Down arrow descends'); }
+  /* visual-only damage: scuffed, dulled paint and a dead headlight after hard crashes; free repair in the Garage; never changes stats */
+  dmgApply(cfg) {
+    const d = this.dmg | 0; if (!d || !this.save.settings.damage) return;
+    const mix = (h, k) => { const m = /^#([0-9a-f]{6})$/i.exec(h || ''); if (!m) return h; const n = parseInt(m[1], 16), t = [0x4a, 0x42, 0x3a]; const c = [n >> 16 & 255, n >> 8 & 255, n & 255].map((v, i) => Math.round(v + (t[i] - v) * k)); return '#' + c.map(v => v.toString(16).padStart(2, '0')).join(''); };
+    cfg.frame = mix(cfg.frame, 0.16 * d); cfg.accent = mix(cfg.accent, 0.14 * d); if (d >= 3) cfg.headlight = '#2a2a2a'; if (d >= 2) cfg.led = null;
+  }
+  repairBike() { if (!this.dmg) return false; this.dmg = 0; this.buildPlayerBike(); return true; }
+  addDamage(speed) { if (!this.save.settings.damage || this.s.invuln || this.replay) return; const add = speed >= 16 ? 2 : speed >= 6 ? 1 : 0; if (!add) return; const was = this.dmg | 0; this.dmg = Math.min(4, was + add); if (this.dmg !== was) { this.buildPlayerBike(); this.ui.toast(this.dmg >= 4 ? 'Bike badly damaged. Repair it free in the Garage.' : 'Bike scuffed up'); } }
   buildPlayerBike() {
-    const cfg = this.bikeConfig(); this.cfg = cfg; this.spec = effectiveSpec(this.bikeBase(), cfg);
+    const cfg = this.bikeConfig(); this.dmgApply(cfg); this.cfg = cfg; this.spec = effectiveSpec(this.bikeBase(), cfg);
     if (this.bike) this.scene.freeBike(this.bike);
     this.bike = this.scene.makeBike(this.spec, cfg);
   }
@@ -3601,7 +3719,7 @@ class Game {
 
   /* ---------- input ---------- */
   bindInput() {
-    const used = ['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space','ShiftLeft','ShiftRight','KeyQ','KeyE','KeyX','KeyV','KeyC','KeyM','KeyP','KeyR','KeyL','KeyH','KeyG','Escape','Enter','Tab'];
+    const used = ['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space','ShiftLeft','ShiftRight','KeyQ','KeyE','KeyX','KeyV','KeyC','KeyM','KeyP','KeyR','KeyL','KeyH','KeyG','KeyF','Escape','Enter','Tab'];
     addEventListener('keydown', e => {
       if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.code !== 'Escape') return;
       if (this.mode === 'menu' && e.code !== 'Escape') return;
@@ -3618,6 +3736,22 @@ class Game {
     this.canvas.addEventListener('pointermove', e => { if (!drag || e.pointerId !== drag.id) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY; this.cam.drag -= dx * 0.006; this.cam.pitch = clamp(this.cam.pitch + dy * 0.004, -0.9, 1.0); this.cam.lastDrag = this.t; });
     const end = () => drag = null; this.canvas.addEventListener('pointerup', end); this.canvas.addEventListener('pointercancel', end);
   }
+  /* shop and street interactions: F (or tapping the prompt) near a marked spot */
+  nearSpot() { if (this.mode !== 'ride' || this.replay || this.s.crashed || Math.abs(this.s.v) > 6) return null; let best = null, bd = 1e9; for (const sp of this.world.spots) { const d = Math.hypot(this.s.x - sp.x, this.s.z - sp.z); if (d < sp.r && d < bd && Math.abs(this.s.y - (sp.y || 0)) < 3 && (sp.kind !== 'swap' || this.garageBikes()[sp.slot])) { best = sp; bd = d; } } return best; }
+  garageBikes() { return BIKES.filter(b => this.prog.owns(b.id) && (!b.hidden || this.prog.owns(b.id))); }
+  spotLabel(sp) { if (sp.kind !== 'swap') return sp.label; const b = this.garageBikes()[sp.slot]; return b ? (b.id === this.save.bike ? b.name + ' (riding it)' : 'Ride the ' + b.name) : ''; }
+  interact() {
+    const sp = this.nearSpot(); if (!sp) return; const P = this.prog, u = this.ui, price = sp.price || 0;
+    if (price && P.p.cash < price) return u.toast('Not enough cash');
+    if (sp.kind === 'swap') { const b = this.garageBikes()[sp.slot]; if (!b) return; if (b.id !== this.save.bike) { this.selectBike(b.id); u.toast('Swapped to the ' + b.name); } return; }
+    if (sp.kind === 'vend') { P.p.cash -= price; P.reward(10, 0, sp.what || 'Snack'); u.toast(`${sp.what}: -$${price}, +10 XP`); }
+    else if (sp.kind === 'charge') { if (this.s.batt > 0.98) return u.toast('Battery already full'); P.p.cash -= price; this.s.batt = 1; this.sound.blip(true); u.toast('Fully charged: -$' + price); }
+    else if (sp.kind === 'bench') { this.s.batt = Math.min(1, this.s.batt + 0.15); this.s.v = 0; u.toast('You sit and watch the street. Battery +15%'); }
+    else if (sp.kind === 'bike') { const fixed = this.repairBike(); u.toast(fixed ? 'Bike repaired for free' : 'Bike is in good shape'); this.ui.phone.toggle(true); this.ui.phone.go('garage'); }
+    else if (sp.kind === 'custom') { this.openMenu(); u.tab = 'garage'; u.render(); }
+    else if (sp.kind === 'clothes') { this.openMenu(); u.tab = 'rider'; u.render(); }
+    this.persist();
+  }
   toggleWalk() {
     if (this.mode !== 'ride' || this.s.crashed || this.climb || this.replay) return;
     if (!this.walking && Math.abs(this.s.v) > 4.5) return this.ui.toast('Slow down to get off the bike');
@@ -3632,6 +3766,7 @@ class Game {
     if (code === 'KeyC') return this.cycleCamera();
     if (code === 'KeyK') return this.photo();
     if (code === 'KeyG') return this.toggleWalk();
+    if (code === 'KeyF') return this.interact();
     if (code === 'KeyP') return this.replay ? this.exitReplay() : this.startReplay();
     if (this.replay) { if (code === 'Space') this.replay.playing = !this.replay.playing; return; }
     if (code === 'KeyV') this.standToggle = !this.standToggle;
@@ -3730,7 +3865,7 @@ class Game {
   score(dt, events) {
     const s = this.s, run = this.run, rec = this.save.records, geo = comGeom(s, this.spec);
     for (const e of events) {
-      if (e.type === 'crash') { if (/building|wall|house|pillar|pole|shop/.test(e.why)) { this.shake = Math.max(this.shake, Math.min(0.9, 0.25 + e.speed * 0.03)); this.dust(this.s.x + Math.sin(this.s.psi) * 0.7, this.s.z + Math.cos(this.s.psi) * 0.7, 26); for (let i = 0; i < 14; i++) this.sparks.push({ p:[this.s.x + Math.sin(this.s.psi) * 0.6, 0.4 + Math.random() * 0.8, this.s.z + Math.cos(this.s.psi) * 0.6], v:[(Math.random() - 0.5) * 5, Math.random() * 3.5, (Math.random() - 0.5) * 5], life:0.5 + Math.random() * 0.4 }); } this.sound.crash(); if (this.trick) { this.ui.pop('Bailed', e.why); this.trick = null; } else this.ui.pop('Crash', e.why); }
+      if (e.type === 'crash') { if (/building|wall|house|pillar|pole|shop/.test(e.why)) { this.shake = Math.max(this.shake, Math.min(0.9, 0.25 + e.speed * 0.03)); this.dust(this.s.x + Math.sin(this.s.psi) * 0.7, this.s.z + Math.cos(this.s.psi) * 0.7, 26); for (let i = 0; i < 14; i++) this.sparks.push({ p:[this.s.x + Math.sin(this.s.psi) * 0.6, 0.4 + Math.random() * 0.8, this.s.z + Math.cos(this.s.psi) * 0.6], v:[(Math.random() - 0.5) * 5, Math.random() * 3.5, (Math.random() - 0.5) * 5], life:0.5 + Math.random() * 0.4 }); } this.sound.crash(); this.prog.p.stats.crashes = (this.prog.p.stats.crashes || 0) + 1; this.addDamage(e.speed || 0); if (this.trick) { this.ui.pop('Bailed', e.why); this.trick = null; } else this.ui.pop('Crash', e.why); }
       if (e.type === 'land') { this.sound.thud(e.hit); this.prog.stat('jumps', 1); this.prog.reward(8, 5, 'Jump'); }
       if (e.type === 'curb') this.sound.spring();
       if (e.type === 'hop') this.sound.spring();
@@ -3753,6 +3888,9 @@ class Game {
     if (up && !this.trick) this.trick = { t:0, d:0, points:0, mult:1, max:0, cool:{}, stand:s.stand, one:0, leg:0, high:0, slow:0, off:0, start:this.t };
     const tr = this.trick; if (!tr) return;
     if (up || (s.air && s.th > 0.05)) {
+      tr.turn = (tr.turn || 0) + Math.abs(((s.psi - (tr.psi0 === undefined ? s.psi : tr.psi0) + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI); tr.psi0 = s.psi;
+      if (tr.turn > ((tr.circles || 0) + 1) * 6.2) { tr.circles = (tr.circles || 0) + 1; this.combo('circle', tr.circles > 1 ? `Wheelie circle x${tr.circles}` : 'Wheelie circle', 0.8, 400); }
+      if (tr.d > ((tr.kms || 0) + 1) * 100) { tr.kms = (tr.kms || 0) + 1; this.combo('dist', `${tr.kms * 100} m wheelie`, 0.6, 300 * tr.kms); }
       tr.off = 0; tr.t += dt; tr.d += Math.abs(s.v) * dt; tr.max = Math.max(tr.max, s.th);
       tr.points += dt * (30 + Math.max(0, s.th - 0.3) * 80 + Math.abs(s.v) * 3);
       if (s.stand !== tr.stand) { tr.stand = s.stand; if (tr.t > 0.5) this.combo('stance', s.stand ? 'Stand-up' : 'Sit-down'); }
@@ -3839,7 +3977,7 @@ class Game {
   /* ---------- replay ---------- */
   record() {
     const s = this.s;
-    const f = { t:this.t, b:{ x:s.x, y:s.y, z:s.z, psi:s.psi, th:s.th, lean:s.lean, sway:s.sway, spin:s.spin, steerVis:s.steerVis, susF:s.susF, susR:s.susR, wheel:s.wheel, wheelF:s.wheelF, shift:s.shift, standAmt:s.standAmt, crouch:s.crouch, onehand:s.onehand, leg:s.leg, crashed:s.crashed, crashT:s.crashT, v:s.v, thr:s.thr, skid:s.skid, air:s.air, scrape:s.scrape, crash:s.crash, rider:s.rider ? Object.assign({}, s.rider) : null },
+    const f = { t:this.t, b:{ x:s.x, y:s.y, z:s.z, psi:s.psi, th:s.th, lean:s.lean, sway:s.sway, spin:s.spin, steerVis:s.steerVis, susF:s.susF, susR:s.susR, wheel:s.wheel, wheelF:s.wheelF, shift:s.shift, standAmt:s.standAmt, crouch:s.crouch, onehand:s.onehand, leg:s.leg, crashed:s.crashed, crashT:s.crashT, v:s.v, thr:s.thr, skid:s.skid, air:s.air, scrape:s.scrape, crash:s.crash, rider:s.rider ? Object.assign({}, s.rider, { rg:s.rider.rg ? s.rider.rg.slice() : null, rgp:null }) : null, crashMode:s.crashMode, crashTh:s.crashTh },
       cars:this.traffic.cars.map(c => [c.x, c.z, c.psi, c.wheel, c.brake ? 1 : 0, c.signal, c.hyd, c.th, c.lean, c.type, c.color]),
       crew:this.crew.members.concat(this.racers).map(m => ({ x:m.x, y:m.y, z:m.z, psi:m.psi, th:m.th, lean:m.lean, wheel:m.wheel, style:m.style })) };
     this.replayBuf.push(f); if (this.replayBuf.length > 30 * 45) this.replayBuf.shift();
@@ -3965,7 +4103,15 @@ class Game {
       if (h && !s.crashed && s.y < 1.4) {
         const c = h.car, rel = Math.abs(s.v - c.v * Math.cos(c.psi - s.psi));
         if (c.v > 5 && (!c.rider || rel > 7)) crash(s, 'Hit by ' + h.what, ev);
-        else if (!c.rider && rel > 3 && Math.random() < 0.3) this.traffic.enrage(c);
+        else if (!c.rider && rel > 2 && Math.random() < 0.65) this.traffic.enrage(c);
+      }
+      if (this.net.live && !s.crashed && s.y < 1.6) for (const r of this.net.remotes.values()) {   // riders collide with each other online
+        const q = r.cur; if (!q || r.inMenu || q.crashed || Math.abs(q.y - s.y) > 1.2) continue;
+        const dx = s.x - q.x, dz = s.z - q.z, d = Math.hypot(dx, dz); if (d > 0.95 || d < 1e-4) continue;
+        const nx = dx / d, nz = dz / d, rel = Math.hypot(s.v * Math.sin(s.psi) - q.v * Math.sin(q.psi), s.v * Math.cos(s.psi) - q.v * Math.cos(q.psi));
+        s.x += nx * (0.95 - d) * 0.6; s.z += nz * (0.95 - d) * 0.6;
+        if (rel > 9 && !s.invuln) { crash(s, 'Hit ' + r.name, ev); break; }
+        if (rel > 2) { s.v *= 0.85; ev.push({ type:'bump', hit:rel, what:r.name }); }
       }
       if (!s.crashed && s.y < 1.2 && Math.abs(s.v) > 2.5) for (const pd of this.traffic.peds) {
         if (pd.down || Math.abs(pd.x - s.x) > 1.2 || Math.abs(pd.z - s.z) > 1.2) continue;
@@ -3980,11 +4126,15 @@ class Game {
     else this.lastV = s.v;
   }
   tick(dt) {
+    { const sp = this.nearSpot(); if (sp !== this._spot) { this._spot = sp; { const lb = sp ? this.spotLabel(sp) : ''; this.ui.spotHint(lb ? (sp.price ? `F  ${lb} ($${sp.price})` : `F  ${lb}`) : ''); } } }
+    if (this.mode === 'ride' && !this.replay && (this.sirenT = (this.sirenT || 0) - dt) <= 0) { this.sirenT = 2.7; if (this.traffic.cars.some(c => (c.type === 'police' || c.type === 'ambulance') && Math.hypot(c.x - this.s.x, c.z - this.s.z) < 70)) this.sound.siren(); }
+    if (this.mode !== 'menu' && !this.replay) this.prog.p.stats.playSec = (this.prog.p.stats.playSec || 0) + dt;
     { const w = this.world; if (w.tasks.length) { w.around(this.s.x, this.s.z, 170); w.pump(3); } }
     if (this.s !== this._mountS) { this._mountS = this.s; this.mount = this.mode === 'ride' && this.s.v < 1 ? 1 : 0; }
     if (this.mount > 0) this.mount = this.s.v > 3 || this.s.crashed ? 0 : Math.max(0, this.mount - dt / 1.15);
     this.t += dt; const set = this.save.settings;
-    if (set.cycle && this.mode === 'ride' && !this.replay) set.hour = (set.hour + dt / 50) % 24;
+    if (this.net.live && this.mode === 'ride' && !this.replay) set.hour = (Date.now() / 1000 / 50 + 6) % 24;   // online: everyone shares the same clock
+    else if (set.cycle && this.mode === 'ride' && !this.replay) set.hour = (set.hour + dt / 50) % 24;
     this.envNow = environment(set.hour, set.weather);
     if (this.replay) {
       const rp = this.replay;
@@ -4046,7 +4196,9 @@ class Game {
       const roll = ((b.lean || 0) + (b.sway || 0)) * 0.45, right = [-Math.cos(yaw), 0, Math.sin(yaw)];
       return { eye, at:V.add(eye, dir), fov:1.28, near:0.06, up:V.norm([right[0]*Math.sin(roll), Math.cos(roll), right[2]*Math.sin(roll)]) };
     }
-    const target = [b.x, b.y + 0.95 + Math.sin(Math.max(0, b.th)) * 0.45, b.z];
+    let target = [b.x, b.y + 0.95 + Math.sin(Math.max(0, b.th)) * 0.45, b.z];
+    if (b.crashed && b.rider && b.rider.rg) { const rg = b.rider.rg, k = Math.min(1, (b.crashT || 0) * 2.5); c.rf = c.rf || target.slice(); const hip = [rg[6], rg[7] + 0.3, rg[8]]; for (let i = 0; i < 3; i++) c.rf[i] += (hip[i] - c.rf[i]) * Math.min(1, dt * 6); target = V.lerp(target, c.rf, k); }
+    else c.rf = null;
     if (c.mode === 'cine') {
       const far = c.cine && Math.hypot(c.cine[0] - b.x, c.cine[2] - b.z);
       if (!c.cine || far > 34 || this.t - c.cineT > 9) {
@@ -4067,7 +4219,7 @@ class Game {
     const yaw = c.yaw + c.drag + (side ? -Math.PI/2 : 0) + (b.v < -0.3 ? 0 : 0);
     const dist = side ? 4.8 : 4.3 + Math.abs(b.v) * 0.035, h = side ? 0.35 : 1.15 + c.pitch * 3;
     const at = side ? target : [target[0] + fx*0.8, target[1] + 0.05, target[2] + fz*0.8];
-    let eye = [b.x - Math.sin(yaw)*dist, target[1] + Math.max(-0.75, h), b.z - Math.cos(yaw)*dist];
+    let eye = [target[0] - Math.sin(yaw)*dist, target[1] + Math.max(-0.75, h), target[2] - Math.cos(yaw)*dist];
     const k = this.clear(target, eye); c.k = c.k === undefined || k < c.k ? k : c.k + (k - c.k) * Math.min(1, dt*3);
     eye = V.lerp(target, eye, c.k); if (c.k < 0.6) eye[1] += (0.6 - c.k) * 2;
     eye[1] = Math.max(0.35, eye[1]);
@@ -4130,6 +4282,19 @@ class Game {
       drawRider(dl, sc.parts, rm, riderPose(geo, b, this.t), look, b.th * 0.55);
     }
     else drawRider(dl, sc.parts, frameM, riderPose(geo, b, this.t), look, 0, true, true);
+    // your bikes on display in the Underground Garage
+    if (Math.abs(b.x - 962) < 140 && Math.abs(b.z - 777) < 150) {
+      const list = this.garageBikes(); this.display = this.display || new Map();
+      for (const [id, bk] of this.display) if (!list.some(x => x.id === id)) { sc.freeBike(bk); this.display.delete(id); }
+      let built = 0;
+      list.slice(0, 27).forEach((bd, i) => {
+        let bk = this.display.get(bd.id);
+        if (!bk) { if (built++) return; bk = sc.makeBike(effectiveSpec(bd, {}), makeBikeConfig(bd.id, this.save.garage[bd.id])); this.display.set(bd.id, bk); }
+        const slot = this.world.garageSlots[i], st = { x:slot.x, y:-3.35, z:slot.z, psi:0, th:0, lean:0, wheel:0, susF:0, susR:0, steerVis:0, standAmt:0, shift:0, onehand:0, leg:0 };
+        if (bd.id === this.save.bike) return;
+        drawBike(dl, bk, bikeMatrix(st, bk.geo.wb), st, near(slot.x, slot.z, 40));
+      });
+    } else if (this.display && this.display.size) { for (const bk of this.display.values()) sc.freeBike(bk); this.display.clear(); }
     // cars and AI riders
     const list = cars || this.traffic.cars, blink = (this.t * 2.6) % 1 < 0.5;
     const npc = (m, i) => {
@@ -4150,6 +4315,7 @@ class Game {
       dl.add(ms.body, m, tint, 0, near(c.x, c.z, 70));
       if (c.brake) dl.add(ms.brake, m, null, 0.25, false);
       if (c.signal && blink) dl.add(c.signal > 0 ? ms.left : ms.right, m, null, 0.2, false);
+      if ((c.type === 'police' || c.type === 'ambulance') && Math.hypot(c.x - this.s.x, c.z - this.s.z) < 160) { const fl = Math.floor(this.traffic.time * 5) % 2; pushPool(fx, c.x, c.z, 6.5, fl ? [1, 0.1, 0.1] : [0.15, 0.3, 1], 0.32 + 0.3 * env.night); }
       if (env.night > 0.25) { const L = CAR_DIMS[c.type][0]/2; pushPool(fx, c.x + Math.sin(c.psi)*(L + 4), c.z + Math.cos(c.psi)*(L + 4), 4.2, [1, 0.9, 0.7], 0.38*env.night); pushPool(fx, c.x - Math.sin(c.psi)*(L + 0.6), c.z - Math.cos(c.psi)*(L + 0.6), 1.6, [1, 0.08, 0.04], (c.brake ? 0.75 : 0.3)*env.night); }
     }
     crew.forEach((m, i) => npc(m, m.style ?? i));
@@ -4243,6 +4409,12 @@ function pushStreak(fx, p, d, w, eye, c, a) {
   for (const i of [0,1,2,0,2,3]) { const [v, u, t] = pts[i]; fx.push(v[0], v[1], v[2], c[0], c[1], c[2], a, u, t); }
 }
 
+const UPDATE_LOG = [
+  ['Update 5', ['Bikes are listed cheapest to most expensive', 'Trailpedal E1: a pedal-assist e-bike with turning cranks, pedals and legs', 'Update log in Settings', 'Softer cornering look: the bike leans less and the rider carries the turn (handling unchanged)', 'Road rage is more common but only starts when you hit a driver', 'Cars sometimes skid across the road at you: near misses and hits', 'Online riders and cars can collide; everyone shares the same time of day and traffic', 'Code: free 10k']],
+  ['Update 4', ['Ragdoll rider falls, backward and forward bike crashes, camera follows the rider', 'Turning animation, chain animation, rounder wheels', 'Reworked landings that read the slope under the wheels', 'Sliding and drifting, Wheelie height and sensitivity settings, wheelie circles and distance combos']],
+  ['Update 3', ['10 new bikes: e-dirt, enduro, motard, fat-tire and custom', 'Shops and store interiors, chargers, benches and a workbench', 'Emergency vehicles, pedestrians who stand around, cars that yield to sirens', 'Visual bike damage with free repair, and a 3D Underground Garage', 'Online rooms without accounts: 5 recommended, up to 10']],
+  ['Earlier updates', ['Open-world Los Angeles with districts, weather and night', 'Wheelies, jumps, combos, races, daily and weekly challenges and levels', 'Garage customization, phone with crews, events and photos, replays and clips', 'Codes in Settings']],
+];
 /* Menus, HUD, map, touch controls. */
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -4256,6 +4428,7 @@ class UI {
     document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { this.tab = b.dataset.tab; this.render(); });
     $('go').onclick = () => { b4(); game.startMode(this.mode, this.mode === 'race' ? null : this.spawn); this.started = true; };
     $('back').onclick = () => { b4(); game.resume(); };
+    $('spotHint').onclick = () => game.interact();
     const b4 = () => { document.activeElement?.blur(); game.sound.start(); };
     $('btnMenu').onclick = () => { game.exitReplay(); game.openMenu(); };
     $('btnMap').onclick = e => { e.currentTarget.blur(); this.showMap(!this.mapOpen); };
@@ -4322,6 +4495,7 @@ class UI {
     if (this.tab === 'garage') {
       const cfg = g.bikeConfig(), sp = g.prog.owns(sv.bike) ? g.spec : (BIKES.find(x => x.id === sv.bike) || g.spec), opt = (k) => v => g.setBikeOption(k, v);
       const list = el('div', 'bikes'); for (const b of BIKES) { const own = g.prog.owns(b.id); if (b.hidden && !own) continue; const btn = el('button', 'bk' + (b.id === sv.bike ? ' on' : '') + (own ? '' : ' locked')); btn.setAttribute('aria-pressed', b.id === sv.bike); btn.append(el('b', null, b.name), el('span', null, own ? b.cls : `Locked · $${b.price.toLocaleString('en-US')}`)); btn.onclick = () => { g.selectBike(b.id); this.render(); }; list.appendChild(btn); } body.appendChild(list);
+      if (g.dmg) { const rb = el('button', 'chip on wide', 'Repair bike (free)'); rb.onclick = () => { g.repairBike(); this.render(); }; body.appendChild(rb); }
       if (!g.prog.owns(sv.bike)) { const bb = BIKES.find(x => x.id === sv.bike), buy = el('button', 'chip on wide', g.prog.cash >= bb.price ? `Unlock ${bb.name} for $${bb.price.toLocaleString('en-US')}` : `${bb.name} costs $${bb.price.toLocaleString('en-US')}. You have $${g.prog.cash.toLocaleString('en-US')}. Ride and complete challenges to earn more.`); buy.disabled = g.prog.cash < bb.price; buy.onclick = () => { if (g.prog.buy(bb.id)) { g.ui.toast(`Unlocked the ${bb.name}`); this.render(); } }; body.appendChild(buy); }
       const stats = el('div', 'stats'); const bar = (n, v, txt) => { const r = el('div', 'stat'); const t = el('i'); const f = el('u'); f.style.width = Math.round(clamp(v, 0.04, 1) * 100) + '%'; t.appendChild(f); r.append(el('span', null, n), t, el('em', null, txt)); stats.appendChild(r); };
       bar('Top speed', sp.vmax / 48, `${this.speed(sp.vmax)} ${S.units}`); bar('Power', Math.sqrt(sp.power / 60000), `${(sp.power/1000).toFixed(1)} kW`); bar('Pull', sp.force / sp.mass / 11, `${(sp.force/sp.mass).toFixed(1)} m/s²`); bar('Brakes', sp.brake / 12, sp.brake.toFixed(1)); bar('Battery', Math.sqrt(sp.batt / 13), `${sp.batt.toFixed(1)} kWh`); body.appendChild(stats);
@@ -4342,7 +4516,7 @@ class UI {
       this.seg(body, 'Suspension', [[0,'Soft'],[1,'Stock'],[2,'Stiff']], cfg.susp, opt('susp'));
       this.swatches(body, 'LED strips', ['#38e8ff','#ff2fd0','#7cff4f','#ff8a1f','#6b5cff','#ff2b2b','#ffffff'], cfg.led, opt('led'), 'Off');
       this.swatches(body, 'Headlight', ['#fff3d0','#eaf4ff','#8fc4ff','#ffc13b'], cfg.headlight, opt('headlight'));
-      this.seg(body, 'Motor sound', [['whine','Whine'],['deep','Deep hum'],['turbine','Turbine']], cfg.motor, v => { g.setBikeOption('motor', v); g.sound.start(); });
+      this.seg(body, 'Motor sound', [['whine','Whine'],['buzz','Buzz'],['growl','Growl'],['deep','Deep hum'],['turbine','Turbine']], cfg.motor, v => { g.setBikeOption('motor', v); g.sound.start(); });
     }
     if (this.tab === 'rider') {
       const R = sv.rider, set = k => v => { R[k] = v; g.persist(); };
@@ -4364,6 +4538,9 @@ class UI {
       card('Contest best', r.contest ? this.dist(r.contest) : 'None yet'); card('Freestyle best', r.freestyle ? r.freestyle.toLocaleString('en-US') : 'None yet'); card('Sunset Sprint', r.race ? r.race.toFixed(1) + ' s' : 'None yet'); body.appendChild(grid);
       if (r.runs.length) { const w = el('div', 'tablewrap'), t = el('table'), head = el('tr'); ['#','Score','Time','Distance','Bike'].forEach(h => head.appendChild(el('th', null, h))); t.appendChild(head);
         r.runs.forEach((q, i) => { const tr = el('tr'); [i + 1, Number(q.score).toLocaleString('en-US'), Number(q.t).toFixed(1) + ' s', this.dist(q.d), q.bike].forEach(v => tr.appendChild(el('td', null, String(v)))); t.appendChild(tr); }); w.appendChild(t); body.appendChild(w); }
+      const st = g.prog.p.stats, hrs = (st.playSec || 0) / 3600, sg = el('div', 'recs'); const sc = (n, v) => { const d = el('div', 'rec'); d.append(el('span', null, n), el('b', null, v)); sg.appendChild(d); };
+      sc('Level', String(g.prog.level)); sc('Cash', '$' + g.prog.cash.toLocaleString('en-US')); sc('Distance ridden', this.dist(st.totalDist || 0)); sc('Races', String(st.totalRaces || 0)); sc('Crashes', String(st.crashes || 0)); sc('Play time', hrs >= 1 ? hrs.toFixed(1) + ' h' : Math.round((st.playSec || 0) / 60) + ' min'); sc('Bikes owned', g.prog.p.unlocked.length + ' of ' + BIKES.filter(b => !b.hidden).length);
+      body.appendChild(el('h4', null, 'Statistics')); body.appendChild(sg);
       body.appendChild(el('p', 'note', 'These are your own runs, saved in this browser. A shared online leaderboard is not part of this stage.'));
       const b = el('button', 'chip wide', 'Clear records'); let armed = false; b.onclick = () => { if (!armed) { armed = true; b.textContent = 'Press again to clear'; return; } sv.records = DEFAULT_SAVE().records; g.persist(); this.render(); }; body.appendChild(b);
     }
@@ -4378,12 +4555,19 @@ class UI {
       this.seg(body, 'Show FPS', [[false,'Off'],[true,'On']], !!S.showFps, save('showFps', v => { $('fps').hidden = !v; }));
       body.appendChild(el('p', 'note', 'Auto sharpness lowers the picture resolution when your device struggles and raises it again when it can cope. If it still cannot keep up it steps the graphics down. Ultra is for fast computers.'));
       this.seg(body, 'Volume', [[0,'Mute'],[0.35,'Low'],[0.7,'Medium'],[1,'Loud']], S.volume, save('volume', v => { g.sound.start(); g.sound.setVolume(v); }));
+      const sv = k => save(k);
+      this.seg(body, 'Wheelie height', [['low','Low (safe)'],['normal','Normal'],['high','High']], S.whHeight || 'normal', sv('whHeight'));
+      for (const [k, n] of [['sSteer','Steering sensitivity'],['sThr','Throttle sensitivity'],['sBrk','Brake sensitivity'],['sWh','Wheelie sensitivity']]) this.seg(body, n, [['low','Low'],['normal','Normal'],['high','High']], S[k] || 'normal', sv(k));
       this.seg(body, 'Handling', [['arcade','Arcade'],['standard','Standard'],['realistic','Realistic']], S.handling || 'standard', save('handling'));
       { const row = el('div', 'row'); row.appendChild(el('span', 'lab', 'Code')); const box = el('div', 'opts'); const inp = el('input'); inp.type = 'text'; inp.placeholder = 'Enter a code'; inp.maxLength = 24; inp.autocomplete = 'off'; inp.setAttribute('aria-label', 'Code');
         inp.style.cssText = 'flex:1;min-width:0;background:rgba(255,255,255,.07);border:1px solid var(--line);border-radius:4px;color:var(--ink);font:500 16px var(--body);padding:7px 9px;-webkit-user-select:text;user-select:text';
         const msg = el('p', 'note', ''); const go = () => { msg.textContent = g.redeemCode(inp.value); inp.value = ''; }; const btn = el('button', 'chip on', 'Redeem'); btn.onclick = go;
         for (const ev of ['keydown', 'keyup']) inp.addEventListener(ev, e => { e.stopPropagation(); if (ev === 'keydown' && e.key === 'Enter') go(); });
         box.append(inp, btn); row.appendChild(box); body.append(row, msg); }
+      { const d = el('details', 'note'); d.style.cssText = 'margin:8px 0'; const sm = el('summary', null, 'Update log'); sm.style.cssText = 'cursor:pointer;font-weight:600'; d.appendChild(sm);
+        for (const [t, items] of UPDATE_LOG) { const h = el('b', null, t); h.style.cssText = 'display:block;margin-top:8px'; const ul = el('ul'); ul.style.cssText = 'margin:3px 0 0 18px;padding:0'; for (const it of items) ul.appendChild(el('li', null, it)); d.append(h, ul); }
+        body.appendChild(d); }
+      this.seg(body, 'Bike damage (visual)', [[true,'On'],[false,'Off']], S.damage !== false, save('damage', () => g.buildPlayerBike()));
       this.seg(body, 'Blood effects', [[true,'On'],[false,'Off']], S.gore !== false, save('gore'));
       this.seg(body, 'Units', [['mph','mph / ft'],['kmh','km/h / m']], S.units === 'mph' ? 'mph' : 'kmh', save('units'));
       this.seg(body, 'Touch controls', [[null,'Auto'],[true,'Show'],[false,'Hide']], S.touch, save('touch', () => this.applyTouch()));
@@ -4407,7 +4591,8 @@ class UI {
     const host = document.getElementById('splat'); if (!host) return;
     for (let i = 0; i < 4 + Math.round(k * 6); i++) { const d = document.createElement('i'), sz = 40 + Math.random() * 150 * k; d.style.cssText = `left:${Math.random() * 100}%;top:${Math.random() * 100}%;width:${sz}px;height:${sz * (0.7 + Math.random() * 0.6)}px`; host.appendChild(d); setTimeout(() => d.remove(), 6200); }
   }
-  toast(t) { const e = $('toast'); e.textContent = t; e.classList.add('show'); this.toastT = 2.6; }
+  spotHint(t) { const e = $('spotHint'); e.textContent = t; e.hidden = !t; }
+  toast(t) { const e = $('toast'); e.textContent = t; e.classList.add('show'); this.toastT = 2.6; $('pop').style.marginBottom = Math.max(0, e.offsetHeight - 28) + 'px'; }
   pop(label, value) { $('popLabel').textContent = label; $('popValue').textContent = value; const e = $('pop'); e.classList.remove('show'); void e.offsetWidth; e.classList.add('show'); this.popT = 2.2; }
   clearPop() { $('pop').classList.remove('show'); this.popT = 0; }
   showReplay(on) { $('replaybar').hidden = !on; $('cluster').hidden = on; $('rSpeed').textContent = 'Speed 1×'; this.applyTouch(); }
@@ -4490,7 +4675,7 @@ class UI {
     const st = el('div', 'stat'), dot = el('i', 'dot'), msg = el('span');
     const live = n.status === 'on';
     dot.className = 'dot ' + (live && n.connected ? 'on' : n.status === 'connecting' || live ? 'warn' : n.status === 'off' ? '' : 'bad');
-    msg.textContent = live ? (n.connected ? `Connected to room “${n.code}”. ${n.remotes.size} other ${n.remotes.size === 1 ? 'rider' : 'riders'} here.` : 'Connection lost. Trying to reconnect…') : n.status === 'connecting' ? 'Connecting…' : n.status === 'unavailable' ? 'Live rooms are not available in this view. Open the shared page while signed in to Claude. People who open it from a public link cannot connect.' : n.status === 'error' ? n.err : 'Not connected. Pick a room name and tap Join. Friends who type the same name ride with you.';
+    msg.textContent = live ? (n.connected ? `Connected to room “${n.code}”. ${n.remotes.size} other ${n.remotes.size === 1 ? 'rider' : 'riders'} here. Rooms run up to 10 riders; 5 or fewer runs smoothest.` : 'Connection lost. Trying to reconnect…') : n.status === 'connecting' ? 'Connecting…' : n.status === 'unavailable' ? 'Live rooms are not available in this view. Open the shared page while signed in to Claude. People who open it from a public link cannot connect.' : n.status === 'error' ? n.err : 'Not connected. Pick a room name and tap Join. Friends who type the same name ride with you.';
     st.append(dot, msg); w.appendChild(st);
     const f1 = el('div', 'field'), l1 = el('label', null, 'Name'), nm = el('input'); nm.type = 'text'; nm.maxLength = 16; nm.value = S.name; nm.setAttribute('aria-label', 'Your name');
     nm.onchange = () => { S.name = cleanText(nm.value, 16) || S.name; nm.value = S.name; g.persist(); n.sig = ''; };
@@ -4590,4 +4775,4 @@ boot().catch(e => { const l = document.getElementById('loading'); if (l) { l.cla
 })();
 </script>
 
-</html>
+</body></html>
